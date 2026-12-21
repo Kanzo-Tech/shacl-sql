@@ -53,6 +53,21 @@ pub struct Vertex {
     pub blank: bool,
     /// The vertex ids before this type's.
     pub offset: i64,
+    /// Bounds of the subject column, `[min, max]`, when the storage keeps them (a Parquet
+    /// column's statistics): a lookup of a given IRI skips the types it cannot be in. Without
+    /// them, a shapes graph's few constants were looked up in every subject of the graph (205 of
+    /// the 230 MB the browser read for the human proteome).
+    #[serde(default)]
+    pub min: Option<String>,
+    #[serde(default)]
+    pub max: Option<String>,
+}
+
+impl Vertex {
+    /// Whether the subject `value` may be one of this type's.
+    fn may_hold(&self, value: &str) -> bool {
+        self.min.as_deref().is_none_or(|min| min <= value) && self.max.as_deref().is_none_or(|max| value <= max)
+    }
 }
 
 /// A vertex of a map: a type, and the column of the row's index in it.
@@ -149,8 +164,19 @@ impl Mapping {
 
     /// The dictionary: every vertex's id and text, `id, value`.
     pub(crate) fn dictionary(&self) -> Result<Query, SqlCompileError> {
+        self.dictionary_of(None)
+    }
+
+    /// The part of the dictionary that may hold `values`: the types whose subject bounds admit
+    /// one of them; every type when `values` is `None`.
+    pub(crate) fn dictionary_of(&self, values: Option<&[&str]>) -> Result<Query, SqlCompileError> {
         let mut bodies = Vec::new();
         for (at, v) in self.vertices.iter().enumerate() {
+            if let Some(values) = values
+                && !values.iter().any(|x| v.may_hold(x))
+            {
+                continue;
+            }
             let node = self.node(
                 "v",
                 &NodeRef {

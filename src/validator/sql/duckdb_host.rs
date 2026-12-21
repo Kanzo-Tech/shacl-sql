@@ -133,13 +133,19 @@ impl DuckDbEngine {
                 "CREATE TABLE \"{t}\" AS SELECT CAST(row_number() OVER (ORDER BY v) - 1 AS BIGINT) AS idx, v AS subject FROM \
                  (SELECT s_value AS v FROM \"{plain}\" WHERE s_type = '{kind}' UNION SELECT o_value FROM \"{plain}\" WHERE o_type = '{kind}')"
             ))?;
-            let n: i64 = c.query_row(&format!("SELECT count(*) FROM \"{t}\""), [], |r| r.get(0))?;
+            let (n, min, max): (i64, Option<String>, Option<String>) = c.query_row(
+                &format!("SELECT count(*), min(subject), max(subject) FROM \"{t}\""),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             mapping.vertices.push(Vertex {
                 table: format!("\"{t}\""),
                 index: "idx".to_owned(),
                 subject: "subject".to_owned(),
                 blank,
                 offset,
+                min,
+                max,
             });
             offset += n;
         }

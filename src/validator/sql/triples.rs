@@ -136,10 +136,11 @@ impl Triples {
     /// The table of the IRIs the shapes name that are vertices, `id, value`, for the script to
     /// create before any other: `None` unless the graph is mapped.
     pub(crate) fn constants(&self) -> Option<(String, Query)> {
-        let Source::Mapping(_) = &self.source else {
+        let Source::Mapping(m) = &self.source else {
             return None;
         };
         let named = self.named.borrow();
+        let among: Vec<&str> = named.iter().map(String::as_str).collect();
         let values = if named.is_empty() {
             vec![string("")]
         } else {
@@ -148,7 +149,7 @@ impl Triples {
         Some((
             self.constants_name.clone(),
             SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
-                .from(cte_ref(&self.dictionary_name, "d"))
+                .from(derived(m.dictionary_of(Some(&among)).expect("checked in mapped"), "d"))
                 .filter(one_of(col("d", "value"), values))
                 .into_query(),
         ))
