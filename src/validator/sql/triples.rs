@@ -28,7 +28,7 @@ use crate::validator::sql::ast::{
 };
 use crate::validator::sql::term::{BLANK, IRI, TermExpr};
 use rudof_iri::IriS;
-use rudof_rdf::vocab::{RdfVocab, RdfsVocab};
+use rudof_rdf::rdf_core::vocabs::{RdfVocab, RdfsVocab};
 use sqlparser::ast::{ObjectName, Query, SelectItem, TableFactor};
 
 /// The predicate column.

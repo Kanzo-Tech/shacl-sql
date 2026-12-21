@@ -23,14 +23,14 @@
 //! profile of the first: the SHACL Core the fragment papers define.
 
 use crate::algebra::DenoteError;
-use crate::ir::{IRComponent, IRSchema, IRShape, ShapeLabelIdx};
-use crate::types::Target;
+use shacl::ir::{IRComponent, IRSchema, IRShape, ShapeLabelIdx};
+use shacl::types::Target;
 use rudof_iri::IriS;
-use rudof_rdf::backend::{OxigraphInMemory, ReaderMode};
-use rudof_rdf::term::Object;
-use rudof_rdf::term::Triple as _;
-use rudof_rdf::vocab::{RdfsVocab, ShaclVocab};
-use rudof_rdf::{NeighsRDF, RDFFormat, Rdf};
+use rudof_rdf::rdf_impl::{OxigraphInMemory, ReaderMode};
+use rudof_rdf::rdf_core::term::Object;
+use rudof_rdf::rdf_core::term::Triple as _;
+use rudof_rdf::rdf_core::vocabs::ShaclVocab;
+use rudof_rdf::rdf_core::{NeighsRDF, RDFFormat, Rdf};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::sync::OnceLock;
@@ -86,7 +86,7 @@ fn read(profile: &str) -> HashSet<IriS> {
     let graph =
         OxigraphInMemory::from_str(profile, &RDFFormat::Turtle, None, &ReaderMode::Strict).expect("the profile parses");
     graph
-        .triples_with_predicate(&RdfsVocab::rdfs_member().into())
+        .triples_with_predicate(&crate::upstream::rdfs_member().into())
         .expect("the profile is read")
         .filter_map(|t| match OxigraphInMemory::term_as_object(&t.into_components().2) {
             Ok(Object::Iri(iri)) => Some(iri),
@@ -123,7 +123,7 @@ pub(crate) fn unchecked(
             mark(&mut out, *idx, Reason::Outside(outside));
         }
     }
-    for idx in schema.dependency_graph().recursive() {
+    for idx in crate::upstream::recursive(schema) {
         mark(&mut out, idx, Reason::Recursive);
     }
 
@@ -204,7 +204,7 @@ fn vocabulary(shape: &IRShape) -> Vec<IriS> {
             Target::ObjectsOf(_) | Target::WrongObjectsOf(_) => ShaclVocab::sh_target_objects_of(),
             // A class that is a shape: no SHACL element is written for it.
             Target::ImplicitClass(_) | Target::WrongImplicitClass(_) => continue,
-            Target::Where(_) => ShaclVocab::sh_target_where(),
+            Target::Where(_) | Target::WrongWhere(_) => ShaclVocab::sh_target_where(),
         });
     }
     out
@@ -214,7 +214,7 @@ fn vocabulary(shape: &IRShape) -> Vec<IriS> {
 fn references(schema: &IRSchema, shape: &IRShape) -> Vec<ShapeLabelIdx> {
     let mut out: Vec<ShapeLabelIdx> = Vec::new();
     for component in shape.components() {
-        out.extend(component.shapes().into_iter().map(|(idx, _)| idx));
+        out.extend(crate::upstream::shapes(component).into_iter().map(|(idx, _)| idx));
         if let IRComponent::QualifiedValueShape(qvs) = component {
             out.extend(qvs.siblings().iter().copied());
         }

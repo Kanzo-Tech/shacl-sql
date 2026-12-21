@@ -9,8 +9,8 @@ use crate::validator::sql::triples::COLUMNS;
 use crate::validator::sql::{RESULT_COLUMNS, Row, SqlCompileError, SqlEngine};
 use duckdb::{Connection, appender_params_from_iter};
 use rudof_iri::IriS;
-use rudof_rdf::NeighsRDF;
-use rudof_rdf::term::Triple;
+use rudof_rdf::rdf_core::NeighsRDF;
+use rudof_rdf::rdf_core::term::Triple;
 
 /// A DuckDB connection as a [`SqlEngine`].
 pub struct DuckDbEngine {

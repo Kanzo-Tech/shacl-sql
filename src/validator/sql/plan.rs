@@ -1,13 +1,13 @@
 //! The compiled script, the host's engine, and the report built from rows.
 
 use crate::algebra::{Check, Unchecked};
-use crate::ir::IRSchema;
+use shacl::ir::IRSchema;
 use crate::validator::report::{ValidationReport, ValidationResult};
 use crate::validator::sql::SqlCompileError;
 use crate::validator::sql::render::RESULT_COLUMNS;
 use crate::validator::sql::term::decode;
 use rudof_iri::IriS;
-use rudof_rdf::term::Object;
+use rudof_rdf::rdf_core::term::Object;
 use std::fmt::Display;
 
 /// One row of the script's query, in [`RESULT_COLUMNS`] order: the index of

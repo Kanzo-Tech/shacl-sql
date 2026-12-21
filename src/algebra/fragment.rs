@@ -50,13 +50,14 @@
 
 use crate::algebra::denote::{Components, Denoter, Normal, Rows, Start, normalise};
 use crate::algebra::{CmpOp, DenoteError, Expr, Op, Plan, Pred, RelId, Sort, profile};
-use crate::ir::components::QualifiedValueShape;
-use crate::ir::{IRComponent, IRSchema, IRShape, ShapeLabelIdx};
-use crate::types::Target;
+use shacl::ir::components::QualifiedValueShape;
+use shacl::ir::{IRComponent, IRSchema, IRShape, ShapeLabelIdx};
+use shacl::ir::IRNodeExpr;
+use shacl::types::Target;
 use rudof_iri::IriS;
-use rudof_rdf::SHACLPath;
-use rudof_rdf::term::Object;
-use rudof_rdf::vocab::{RdfVocab, RdfsVocab, ShaclVocab};
+use rudof_rdf::rdf_core::SHACLPath;
+use rudof_rdf::rdf_core::term::Object;
+use rudof_rdf::rdf_core::vocabs::{RdfVocab, RdfsVocab, ShaclVocab};
 use std::collections::HashMap;
 
 /// The plan of the fragment of `schema`: no checks, the [`Plan::fragment`]
@@ -82,7 +83,7 @@ pub fn fragment(schema: &IRSchema, scoped: bool) -> Result<Plan, DenoteError> {
     let mut failing = Vec::new();
     for idx in shapes {
         let shape = f.d.shape(idx)?;
-        if shape.deactivated() || f.d.unchecked.contains_key(&idx) {
+        if crate::upstream::deactivated(shape).unwrap_or(false) || f.d.unchecked.contains_key(&idx) {
             continue;
         }
         let Some(focus) = f.d.focus(shape)? else {
@@ -301,7 +302,7 @@ impl<'a> Fragmenter<'_, 'a> {
     // --- targets and shapes --------------------------------------------------
 
     /// The triples that make each node of `nodes` a target of `target`.
-    fn target(&mut self, target: &Target, nodes: RelId) -> Result<Vec<RelId>, DenoteError> {
+    fn target(&mut self, target: &Target<IRNodeExpr>, nodes: RelId) -> Result<Vec<RelId>, DenoteError> {
         let walks = |f: &mut Self, path: Normal| -> Result<Vec<RelId>, DenoteError> {
             let pairs = f.d.path(&path, Start::Nodes(nodes))?;
             Ok(vec![f.trace(&path, pairs)?])
@@ -325,7 +326,7 @@ impl<'a> Fragmenter<'_, 'a> {
             return Ok(memo.clone());
         }
         let shape = self.d.shape(idx)?;
-        if shape.deactivated() {
+        if crate::upstream::deactivated(shape).unwrap_or(false) {
             return Ok(Vec::new());
         }
         if let Some(u) = self.d.unchecked.get(&idx) {
@@ -404,12 +405,15 @@ impl<'a> Fragmenter<'_, 'a> {
             | C::MinLength(_)
             | C::MaxLength(_)
             | C::Pattern(_)
-            | C::SingleLine(_)
             | C::LanguageIn(_)
             | C::In(_) => out.extend(self.along(shape, values)?),
-            C::Class(classes) => {
+            C::Class(class) => {
                 out.extend(self.along(shape, values)?);
-                out.push(self.typed(x, Some(classes))?);
+                let classes: Vec<IriS> = match class.class_rule() {
+                    Object::Iri(iri) => vec![iri.clone()],
+                    _ => Vec::new(),
+                };
+                out.push(self.typed(x, Some(&classes))?);
             },
             C::MaxCount(_)
             | C::UniqueLang(_)
@@ -419,29 +423,38 @@ impl<'a> Fragmenter<'_, 'a> {
             | C::Closed(_)
             | C::Deactivated(_) => {},
             C::HasValue(value) => {
-                let hit = self.op(Op::Filter(values, Pred::Same(Expr::v(), Expr::Const(value.clone()))))?;
+                let hit = self.op(Op::Filter(values, Pred::Same(Expr::v(), Expr::Const(value.value().clone()))))?;
                 out.extend(self.along(shape, hit)?);
             },
-            C::Equals(path) => {
+            C::Equals(equals) => {
+                let path = &SHACLPath::iri(equals.iri().clone());
                 out.extend(self.along(shape, values)?);
                 let other = self.components(shape, nodes, values).other(path)?;
                 out.push(self.other(path, other)?);
             },
-            C::Node(s) => {
+            C::Node(node) => {
+                let s = node.shape();
                 out.extend(self.along(shape, values)?);
                 out.extend(self.shape(*s, x, false)?);
             },
-            C::Not(s) => {
+            C::Not(not) => {
+                let s = not.shape();
                 out.extend(self.along(shape, values)?);
                 out.extend(self.shape(*s, x, true)?);
             },
             C::And(shapes) => {
+                let shapes = shapes.shapes();
                 out.extend(self.along(shape, values)?);
                 for s in shapes {
                     out.extend(self.shape(*s, x, false)?);
                 }
             },
-            C::Or(shapes) | C::Xone(shapes) => {
+            C::Or(_) | C::Xone(_) => {
+                let shapes = match component {
+                    C::Or(c) => c.shapes(),
+                    C::Xone(c) => c.shapes(),
+                    _ => unreachable!(),
+                };
                 out.extend(self.along(shape, values)?);
                 for s in shapes {
                     let fails = self.d.fails(*s, x)?;
@@ -495,7 +508,6 @@ impl<'a> Fragmenter<'_, 'a> {
             | C::MinLength(_)
             | C::MaxLength(_)
             | C::Pattern(_)
-            | C::SingleLine(_)
             | C::LanguageIn(_)
             | C::In(_) => out.extend(self.along(shape, hit)?),
             C::Class(_) => {
@@ -510,22 +522,26 @@ impl<'a> Fragmenter<'_, 'a> {
                 })?;
                 out.extend(self.along(shape, pairs)?);
             },
-            C::Equals(path) => {
+            C::Equals(equals) => {
+                let path = &SHACLPath::iri(equals.iri().clone());
                 let other = self.components(shape, nodes, values).other(path)?;
                 let missing = self.op(Op::Filter(values, !Pred::PairMember(Expr::f(), Expr::v(), other)))?;
                 let extra = self.op(Op::Filter(other, !Pred::PairMember(Expr::f(), Expr::v(), values)))?;
                 out.extend(self.along(shape, missing)?);
                 out.push(self.other(path, extra)?);
             },
-            C::Disjoint(path) => {
+            C::Disjoint(disjoint) => {
+                let path = &SHACLPath::iri(disjoint.iri().clone());
                 out.extend(self.along(shape, hit)?);
                 out.push(self.other(path, hit)?);
             },
-            C::LessThan(path) | C::LessThanOrEquals(path) => {
-                let op = match component {
-                    C::LessThan(_) => CmpOp::Lt,
-                    _ => CmpOp::LtEq,
+            C::LessThan(_) | C::LessThanOrEquals(_) => {
+                let (op, iri) = match component {
+                    C::LessThan(c) => (CmpOp::Lt, c.iri()),
+                    C::LessThanOrEquals(c) => (CmpOp::LtEq, c.iri()),
+                    _ => unreachable!(),
                 };
+                let path = &SHACLPath::iri(iri.clone());
                 let other = self.components(shape, nodes, values).other(path)?;
                 // The other path's values `y` with some value `x` of this one
                 // where `x op y` does not hold.
@@ -548,15 +564,18 @@ impl<'a> Fragmenter<'_, 'a> {
                     out.extend(self.along(shape, hit)?);
                 }
             },
-            C::Node(s) => {
+            C::Node(node) => {
+                let s = node.shape();
                 out.extend(self.along(shape, hit)?);
                 out.extend(self.shape(*s, x, true)?);
             },
-            C::Not(s) => {
+            C::Not(not) => {
+                let s = not.shape();
                 out.extend(self.along(shape, hit)?);
                 out.extend(self.shape(*s, x, false)?);
             },
             C::And(shapes) => {
+                let shapes = shapes.shapes();
                 out.extend(self.along(shape, hit)?);
                 for s in shapes {
                     if let Some(fails) = self.d.fails(*s, x)? {
@@ -566,12 +585,14 @@ impl<'a> Fragmenter<'_, 'a> {
                 }
             },
             C::Or(shapes) => {
+                let shapes = shapes.shapes();
                 out.extend(self.along(shape, hit)?);
                 for s in shapes {
                     out.extend(self.shape(*s, x, true)?);
                 }
             },
             C::Xone(shapes) => {
+                let shapes = shapes.shapes();
                 // None conforms, or more than one does.
                 out.extend(self.along(shape, hit)?);
                 let mut none = Vec::new();

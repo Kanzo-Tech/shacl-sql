@@ -25,14 +25,15 @@
 
 use crate::algebra::profile::{self, Unchecked};
 use crate::algebra::{Check, CmpOp, Expr, Key, Kind, Op, Parameters, Plan, PlanBuilder, Pred, RelId, Sort, SortError};
-use crate::ir::components::{Closed, QualifiedValueShape};
-use crate::ir::{IRComponent, IRSchema, IRShape, ReifierInfo, ShapeLabelIdx};
-use crate::types::{NodeKind, Severity, Target};
+use shacl::ir::components::{Closed, QualifiedValueShape};
+use shacl::ir::{IRComponent, IRSchema, IRShape, ReifierInfo, ShapeLabelIdx};
+use shacl::ir::IRNodeExpr;
+use shacl::types::{NodeKind, Severity, Target};
 use rudof_iri::IriS;
-use rudof_rdf::SHACLPath;
-use rudof_rdf::term::Object;
-use rudof_rdf::term::literal::ConcreteLiteral;
-use rudof_rdf::vocab::{RdfVocab, RdfsVocab, ShaclVocab};
+use rudof_rdf::rdf_core::SHACLPath;
+use rudof_rdf::rdf_core::term::Object;
+use rudof_rdf::rdf_core::term::literal::ConcreteLiteral;
+use rudof_rdf::rdf_core::vocabs::{RdfVocab, ShaclVocab};
 use std::collections::{HashMap, HashSet};
 
 /// Why a shapes graph has no denotation here.
@@ -72,7 +73,7 @@ pub fn denote(schema: &IRSchema, scoped: bool) -> Result<Plan, DenoteError> {
     shapes.sort_unstable();
     for idx in shapes {
         let shape = d.shape(idx)?;
-        if shape.deactivated() {
+        if crate::upstream::deactivated(shape).unwrap_or(false) {
             continue;
         }
         if let Some(focus) = d.focus(shape)? {
@@ -224,9 +225,12 @@ impl<'a> Denoter<'a> {
         }))
     }
 
-    fn target(&mut self, target: &Target) -> Result<RelId, DenoteError> {
+    fn target(&mut self, target: &Target<IRNodeExpr>) -> Result<RelId, DenoteError> {
         match target {
-            Target::Node(node) => self.op(Op::Constants(vec![node.clone()])),
+            Target::Node(expr) => match crate::upstream::constant(expr) {
+                Some(node) => self.op(Op::Constants(vec![node])),
+                None => Err(DenoteError::MalformedTarget(format!("{target}: a node expression this engine does not evaluate"))),
+            },
             Target::Class(class) | Target::ImplicitClass(class) => match class {
                 Object::Iri(iri) => self.op(Op::Class(iri.clone())),
                 // Only an IRI names a class.
@@ -259,7 +263,8 @@ impl<'a> Denoter<'a> {
             | Target::WrongClass(_)
             | Target::WrongSubjectsOf(_)
             | Target::WrongObjectsOf(_)
-            | Target::WrongImplicitClass(_) => Err(DenoteError::MalformedTarget(format!(
+            | Target::WrongImplicitClass(_)
+            | Target::WrongWhere(_) => Err(DenoteError::MalformedTarget(format!(
                 "{target}: the target value has the wrong term kind"
             ))),
         }
@@ -389,7 +394,7 @@ impl<'a> Denoter<'a> {
             )));
         }
         let shape = self.shape(idx)?;
-        if shape.deactivated() {
+        if crate::upstream::deactivated(shape).unwrap_or(false) {
             self.fails.insert((idx, candidates), None);
             return Ok(None);
         }
@@ -431,7 +436,7 @@ impl<'a> Denoter<'a> {
     /// The checks of `shape` for the focus relation `focus` (a bag when `bag`).
     fn emit(&mut self, idx: ShapeLabelIdx, focus: RelId, bag: bool) -> Result<(), DenoteError> {
         let shape = self.shape(idx)?;
-        if shape.deactivated() || self.unchecked.contains_key(&idx) {
+        if crate::upstream::deactivated(shape).unwrap_or(false) || self.unchecked.contains_key(&idx) {
             return Ok(());
         }
         let distinct = if bag { self.op(Op::Distinct(focus))? } else { focus };
@@ -446,15 +451,8 @@ impl<'a> Denoter<'a> {
             } else {
                 rows.rows
             };
-            // What a reifier says of the one constraint overrides the shape.
-            let annotation = index.map(|i| shape.annotation(i));
-            let severity: Severity = annotation
-                .and_then(|a| a.severity.clone())
-                .unwrap_or_else(|| shape.severity().clone());
-            let message = annotation
-                .and_then(|a| a.message.clone())
-                .or_else(|| shape.message().cloned())
-                .filter(|m| !m.messages().is_empty());
+            let severity: Severity = shape.severity().clone();
+            let message = shape.message().cloned().filter(|m| !m.messages().is_empty());
             self.b.check(Check {
                 shape: idx,
                 component: rows.component,
@@ -715,94 +713,58 @@ impl Components<'_, '_> {
         let v = Expr::v;
         match component {
             // --- value type ---------------------------------------------------
-            IRComponent::Class(classes) => {
-                let mut any = Vec::new();
-                for class in classes {
-                    any.push(Pred::Member(v(), self.d.op(Op::Class(class.clone()))?));
-                }
-                self.value_rows(!Pred::or(any))
+            // Only an IRI names a class: any other value of sh:class admits nothing.
+            IRComponent::Class(class) => match class.class_rule() {
+                Object::Iri(iri) => {
+                    let extent = self.d.op(Op::Class(iri.clone()))?;
+                    self.value_rows(!Pred::Member(v(), extent))
+                },
+                _ => self.value_rows(Pred::True),
             },
-            IRComponent::Datatype(datatypes) => self.value_rows(!Pred::Datatype(v(), datatypes.clone())),
-            IRComponent::NodeKind(node_kinds) => {
+            IRComponent::Datatype(datatype) => self.value_rows(!Pred::Datatype(v(), vec![datatype.datatype().clone()])),
+            IRComponent::NodeKind(node_kind) => {
                 let mut kinds = Vec::new();
-                for node_kind in node_kinds {
-                    kinds.extend(match node_kind {
+                {
+                    kinds.extend(match node_kind.node_kind() {
                         NodeKind::Iri => vec![Kind::Iri],
                         NodeKind::Lit => vec![Kind::Literal],
                         NodeKind::BNode => vec![Kind::Blank],
                         NodeKind::BNodeOrIri => vec![Kind::Blank, Kind::Iri],
                         NodeKind::BNodeOrLit => vec![Kind::Blank, Kind::Literal],
                         NodeKind::IriOrLit => vec![Kind::Iri, Kind::Literal],
-                        NodeKind::TripleTerm => vec![Kind::TripleTerm],
                     });
                 }
                 self.value_rows(!Pred::KindIn(v(), kinds))
             },
             // --- cardinality --------------------------------------------------
-            IRComponent::MinCount(count) if *count <= 0 => Ok(Vec::new()),
-            IRComponent::MinCount(count) => self.count(Pred::True, CmpOp::Lt, *count),
-            IRComponent::MaxCount(count) => self.count(Pred::True, CmpOp::Gt, *count),
+            IRComponent::MinCount(count) if count.min_count() == 0 => Ok(Vec::new()),
+            IRComponent::MinCount(count) => self.count(Pred::True, CmpOp::Lt, count.min_count() as isize),
+            IRComponent::MaxCount(count) => self.count(Pred::True, CmpOp::Gt, count.max_count() as isize),
             // --- value range --------------------------------------------------
-            IRComponent::MinExclusive(lit) => self.range(lit, CmpOp::Gt),
-            IRComponent::MaxExclusive(lit) => self.range(lit, CmpOp::Lt),
-            IRComponent::MinInclusive(lit) => self.range(lit, CmpOp::GtEq),
-            IRComponent::MaxInclusive(lit) => self.range(lit, CmpOp::LtEq),
+            IRComponent::MinExclusive(lit) => self.range(lit.min_exclusive(), CmpOp::Gt),
+            IRComponent::MaxExclusive(lit) => self.range(lit.max_exclusive(), CmpOp::Lt),
+            IRComponent::MinInclusive(lit) => self.range(lit.min_inclusive(), CmpOp::GtEq),
+            IRComponent::MaxInclusive(lit) => self.range(lit.max_inclusive(), CmpOp::LtEq),
             // --- string -------------------------------------------------------
-            IRComponent::MinLength(len) => self.length(*len, CmpOp::GtEq),
-            IRComponent::MaxLength(len) => self.length(*len, CmpOp::LtEq),
+            IRComponent::MinLength(len) => self.length(len.min_length(), CmpOp::GtEq),
+            IRComponent::MaxLength(len) => self.length(len.max_length(), CmpOp::LtEq),
             IRComponent::Pattern(pattern) => {
                 self.value_rows(!Pred::Regex(v(), pattern.pattern().clone(), pattern.flags().cloned()))
             },
-            IRComponent::SingleLine(false) | IRComponent::UniqueLang(false) => Ok(Vec::new()),
-            // A literal whose lexical form matches `[\f\r\n\v]`.
-            IRComponent::SingleLine(true) => self.value_rows(Pred::and(vec![
-                Pred::KindIn(v(), vec![Kind::Literal]),
-                Pred::Regex(v(), "[\u{0C}\r\n\u{0B}]".to_owned(), None),
-            ])),
-            IRComponent::UniqueLang(true) => {
+            IRComponent::UniqueLang(unique) if !unique.unique_lang() => Ok(Vec::new()),
+            IRComponent::UniqueLang(_) => {
                 let rows = self.d.op(Op::Duplicates {
                     pairs: self.values,
                     key: Key::Lang,
                 })?;
                 Ok(self.one(rows))
             },
-            IRComponent::LanguageIn(langs) => self.value_rows(!Pred::LangIn(v(), langs.clone())),
-            // --- list ---------------------------------------------------------
-            IRComponent::MemberShape(shape) => {
-                let lists = self.lists()?;
-                let members = self.members(&lists)?;
-                let member_set = self.d.op(Op::Values(members))?;
-                let member_set = self.d.op(Op::Distinct(member_set))?;
-                let failing = match self.d.fails(*shape, member_set)? {
-                    None => None,
-                    Some(fails) => {
-                        let hit = self.d.op(Op::Filter(members, Pred::Member(v(), fails)))?;
-                        Some(self.d.op(Op::Focus(hit))?)
-                    },
-                };
-                self.list_rows(&lists, failing)
-            },
-            IRComponent::MinListLength(n) => self.list_length(CmpOp::Lt, *n),
-            IRComponent::MaxListLength(n) => self.list_length(CmpOp::Gt, *n),
-            IRComponent::UniqueMembers(unique) => {
-                let lists = self.lists()?;
-                let failing = if *unique {
-                    let members = self.members(&lists)?;
-                    let duplicates = self.d.op(Op::Duplicates {
-                        pairs: members,
-                        key: Key::Term,
-                    })?;
-                    Some(self.d.op(Op::Focus(duplicates))?)
-                } else {
-                    None
-                };
-                self.list_rows(&lists, failing)
-            },
+            IRComponent::LanguageIn(langs) => self.value_rows(!Pred::LangIn(v(), langs.langs().clone())),
             // --- property pair ------------------------------------------------
-            IRComponent::Equals(path) => {
+            IRComponent::Equals(equals) => {
                 // Values the other path lacks, then values of the other path
                 // this one lacks.
-                let other = self.other(path)?;
+                let other = self.other(&SHACLPath::iri(equals.iri().clone()))?;
                 let missing = self
                     .d
                     .op(Op::Filter(self.values, !Pred::PairMember(Expr::f(), v(), other)))?;
@@ -812,18 +774,19 @@ impl Components<'_, '_> {
                 let both = self.d.op(Op::Union(vec![missing, extra]))?;
                 self.rows_of(both, Pred::True)
             },
-            IRComponent::Disjoint(path) => {
-                let other = self.other(path)?;
+            IRComponent::Disjoint(disjoint) => {
+                let other = self.other(&SHACLPath::iri(disjoint.iri().clone()))?;
                 self.value_rows(Pred::PairMember(Expr::f(), v(), other))
             },
-            IRComponent::SubsetOf(path) => {
-                let other = self.other(path)?;
+            IRComponent::SubsetOf(subset) => {
+                let other = self.other(subset.path())?;
                 self.value_rows(!Pred::PairMember(Expr::f(), v(), other))
             },
-            IRComponent::LessThan(path) => self.ordered(path, CmpOp::Lt),
-            IRComponent::LessThanOrEquals(path) => self.ordered(path, CmpOp::LtEq),
+            IRComponent::LessThan(lt) => self.ordered(&SHACLPath::iri(lt.iri().clone()), CmpOp::Lt),
+            IRComponent::LessThanOrEquals(lte) => self.ordered(&SHACLPath::iri(lte.iri().clone()), CmpOp::LtEq),
             // --- logical ------------------------------------------------------
             IRComponent::Or(shapes) => {
+                let shapes = shapes.shapes();
                 let mut fails_all = Vec::new();
                 for shape in shapes {
                     fails_all.push(Pred::member(v(), self.fails(*shape)?));
@@ -831,48 +794,30 @@ impl Components<'_, '_> {
                 self.value_rows(Pred::and(fails_all))
             },
             IRComponent::And(shapes) => {
+                let shapes = shapes.shapes();
                 let mut fails_any = Vec::new();
                 for shape in shapes {
                     fails_any.push(Pred::member(v(), self.fails(*shape)?));
                 }
                 self.value_rows(Pred::or(fails_any))
             },
-            IRComponent::Not(shape) => {
-                let fails = self.fails(*shape)?;
+            IRComponent::Not(not) => {
+                let fails = self.fails(*not.shape())?;
                 self.value_rows(!Pred::member(v(), fails))
             },
             IRComponent::Xone(shapes) => {
+                let shapes = shapes.shapes();
                 let mut conforming = Vec::new();
                 for shape in shapes {
                     conforming.push(!Pred::member(v(), self.fails(*shape)?));
                 }
                 self.value_rows(!Pred::ExactlyOne(conforming))
             },
-            IRComponent::If(if_) => {
-                let conforms_cond = !Pred::member(v(), self.fails(*if_.cond())?);
-                let mut violations = Vec::new();
-                if let Some(then) = if_.then() {
-                    let then = self.fails(*then)?;
-                    violations.push(Pred::and(vec![conforms_cond.clone(), Pred::member(v(), then)]));
-                }
-                if let Some(els) = if_.els() {
-                    let els = self.fails(*els)?;
-                    violations.push(Pred::and(vec![!conforms_cond, Pred::member(v(), els)]));
-                }
-                if violations.is_empty() {
-                    return Ok(Vec::new());
-                }
-                self.value_rows(Pred::or(violations))
-            },
             // --- shape-based --------------------------------------------------
             // `sh:nodeByExpression` with an IRI: the shape it names (§5.3.2).
-            IRComponent::Node(shape) | IRComponent::NodeByExpression(shape) => match self.fails(*shape)? {
+            IRComponent::Node(node) => match self.fails(*node.shape())? {
                 None => Ok(Vec::new()),
                 Some(fails) => self.value_rows(Pred::Member(v(), fails)),
-            },
-            IRComponent::SomeValue(shape) => {
-                let fails = self.fails(*shape)?;
-                self.count(!Pred::member(v(), fails), CmpOp::Lt, 1)
             },
             IRComponent::QualifiedValueShape(qvs) => self.qualified_value_shape(qvs),
             // --- other --------------------------------------------------------
@@ -880,41 +825,25 @@ impl Components<'_, '_> {
             IRComponent::HasValue(value) => {
                 let missing = self.d.op(Op::Filter(
                     self.focus,
-                    !Pred::PairMember(Expr::f(), Expr::Const(value.clone()), self.values),
+                    !Pred::PairMember(Expr::f(), Expr::Const(value.value().clone()), self.values),
                 ))?;
                 let rows = self.d.op(Op::NodeRows(missing))?;
                 Ok(self.one(rows))
             },
             IRComponent::In(values) => {
                 let any = values
+                    .values()
                     .iter()
                     .map(|value| Pred::Same(v(), Expr::Const(value.clone())))
                     .collect();
                 self.value_rows(!Pred::or(any))
             },
-            IRComponent::RootClass(roots) => {
-                // The roots and every class below them by `rdfs:subClassOf*`.
-                let roots = self
-                    .d
-                    .op(Op::Constants(roots.iter().cloned().map(Object::Iri).collect()))?;
-                let below = Normal::ZeroOrMore(Box::new(Normal::Predicate {
-                    iri: RdfsVocab::rdfs_subclass_of_str(),
-                    inverse: true,
-                }));
-                let below = self.d.path(&below, Start::Nodes(roots))?;
-                let classes = self.d.op(Op::Values(below))?;
-                self.value_rows(!Pred::and(vec![
-                    Pred::KindIn(v(), vec![Kind::Iri]),
-                    Pred::Member(v(), classes),
-                ]))
-            },
-            IRComponent::UniqueValuesFor(properties) => self.unique_values_for(properties),
             // A deactivated shape is never denoted; on an active one the
             // component itself raises nothing.
             IRComponent::Deactivated(_) => Ok(Vec::new()),
             // Outside the profile: its shape is unchecked, and never denoted.
-            IRComponent::BasicSparql(_) => Err(DenoteError::Internal(format!(
-                "sh:sparql on {}, an unchecked shape",
+            IRComponent::BasicSparql(_) | IRComponent::Expression(_) | IRComponent::NodeByExpression(_) => Err(DenoteError::Internal(format!(
+                "a node expression or sh:sparql on {}, an unchecked shape",
                 self.shape.id()
             ))),
         }
@@ -972,14 +901,7 @@ impl Components<'_, '_> {
         if !closed.is_closed() {
             return Ok(None);
         }
-        let (mut allowed, by_type) = match closed.by_types() {
-            Some(by_type) => {
-                let mut allowed = closed.ignored_properties().clone();
-                allowed.push(RdfVocab::rdf_type());
-                (allowed, by_type.clone())
-            },
-            None => (self.shape.allowed_properties().into_iter().collect(), Vec::new()),
-        };
+        let (mut allowed, by_type): (Vec<IriS>, Vec<(IriS, Vec<IriS>)>) = (self.shape.allowed_properties().into_iter().collect(), Vec::new());
         allowed.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         allowed.dedup();
         let triples = self.d.op(Op::Triples)?;

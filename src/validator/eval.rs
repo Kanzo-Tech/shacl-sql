@@ -10,17 +10,17 @@
 use crate::algebra::{
     self, Check, CmpOp, Col, Expr, Key, Kind, Op, Plan, Pred, RelId, Unchecked, denote, denote_shape,
 };
-use crate::error::ValidationError;
-use crate::ir::{IRSchema, ShapeLabelIdx};
+use crate::validator::error::ValidationError;
+use shacl::ir::{IRSchema, ShapeLabelIdx};
 use crate::validator::report::{ValidationReport, ValidationResult};
 use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rudof_iri::IriS;
-use rudof_rdf::NeighsRDF;
-use rudof_rdf::term::Object;
-use rudof_rdf::term::Triple as _;
-use rudof_rdf::term::literal::ConcreteLiteral;
-use rudof_rdf::utils::RDFRegex;
-use rudof_rdf::vocab::{RdfVocab, RdfsVocab};
+use rudof_rdf::rdf_core::NeighsRDF;
+use rudof_rdf::rdf_core::term::Object;
+use rudof_rdf::rdf_core::term::Triple as _;
+use rudof_rdf::rdf_core::term::literal::ConcreteLiteral;
+use rudof_rdf::rdf_core::utils::RDFRegex;
+use rudof_rdf::rdf_core::vocabs::{RdfVocab, RdfsVocab};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
@@ -516,7 +516,7 @@ impl<'a, S: NeighsRDF<Term = Term>> Evaluator<'a, S> {
                 .and_then(text)
                 .is_some_and(|s| holds((s.chars().count() as i64).cmp(n), *op)),
             Pred::Compare(a, op, b) => match (term(a).and_then(|t| object(&t)), term(b).and_then(|t| object(&t))) {
-                (Some(a), Some(b)) => a.sparql_compare(&b).is_some_and(|o| holds(o, *op)),
+                (Some(a), Some(b)) => crate::upstream::sparql_compare(&a, &b).is_some_and(|o| holds(o, *op)),
                 _ => false,
             },
             Pred::Same(a, b) => matches!((term(a), term(b)), (Some(a), Some(b)) if a == b),

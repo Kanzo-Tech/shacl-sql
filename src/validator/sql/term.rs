@@ -19,7 +19,7 @@ use crate::validator::sql::ast::{
 use crate::validator::sql::dialect::{CastTarget, Dialect};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term};
 use rudof_iri::IriS;
-use rudof_rdf::term::Object;
+use rudof_rdf::rdf_core::term::Object;
 use sqlparser::ast::{BinaryOperator, Expr, SelectItem};
 use std::str::FromStr;
 

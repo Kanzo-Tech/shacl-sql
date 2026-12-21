@@ -30,7 +30,7 @@ use crate::validator::sql::ast::{
 use crate::validator::sql::dialect::Dialect;
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, LITERAL, TRIPLE, TermExpr, compare_terms, well_formed_for};
 use crate::validator::sql::triples::{PREDICATE_COLUMN, Triples};
-use rudof_rdf::vocab::RdfVocab;
+use rudof_rdf::rdf_core::vocabs::RdfVocab;
 use sqlparser::ast::{BinaryOperator, Expr, Query, SelectItem, SetExpr, TableFactor};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};

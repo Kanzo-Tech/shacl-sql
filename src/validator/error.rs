@@ -1,4 +1,4 @@
-use rudof_rdf::RDFError;
+use rudof_rdf::rdf_core::RDFError;
 use thiserror::Error;
 
 /// Why a graph could not be validated, or a report not be read.

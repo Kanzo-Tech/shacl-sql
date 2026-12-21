@@ -47,7 +47,7 @@ pub use plan::{Row, SqlEngine, SqlError};
 pub use render::RESULT_COLUMNS;
 
 use crate::algebra::{self, DenoteError, Plan, Unchecked, denote};
-use crate::ir::IRSchema;
+use shacl::ir::IRSchema;
 use crate::validator::report::ValidationReport;
 use dialect::{Dialect, DuckDb};
 use plan::SqlPlan;
@@ -214,8 +214,8 @@ fn script<D: Dialect>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rudof_rdf::RDFFormat;
-    use rudof_rdf::backend::ReaderMode;
+    use rudof_rdf::rdf_core::RDFFormat;
+    use rudof_rdf::rdf_impl::ReaderMode;
 
     /// A shapes graph of many shapes, named and blank, most parameters given
     /// more than one value, as the order of a set would scramble them.

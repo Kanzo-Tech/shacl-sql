@@ -7,14 +7,14 @@
 //! the constraint *component* (the SHACL-SPARQL mechanism), with `{$param}`
 //! placeholders named after the component's own parameters.
 
-use crate::types::MessageMap;
+use shacl::types::MessageMap;
 use rudof_iri::IriS;
-use rudof_rdf::backend::{OxigraphInMemory, ReaderMode};
-use rudof_rdf::term::Object;
-use rudof_rdf::term::Triple;
-use rudof_rdf::term::literal::Lang;
-use rudof_rdf::vocab::ShaclVocab;
-use rudof_rdf::{NeighsRDF, RDFFormat, Rdf};
+use rudof_rdf::rdf_impl::{OxigraphInMemory, ReaderMode};
+use rudof_rdf::rdf_core::term::Object;
+use rudof_rdf::rdf_core::term::Triple;
+use rudof_rdf::rdf_core::term::literal::Lang;
+use rudof_rdf::rdf_core::vocabs::ShaclVocab;
+use rudof_rdf::rdf_core::{NeighsRDF, RDFFormat, Rdf};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -168,7 +168,7 @@ pub type Parameters = Vec<(&'static str, String)>;
 
 /// A term as the text of a message: an IRI in its prefixed form when the shapes
 /// graph declares a prefix for it, a literal by its lexical form.
-pub fn display(schema: &crate::ir::IRSchema, term: &Object) -> String {
+pub fn display(schema: &shacl::ir::IRSchema, term: &Object) -> String {
     match term {
         Object::Iri(iri) => schema.prefix_map().qualify(iri),
         Object::Literal(lit) => lit.lexical_form(),
@@ -179,54 +179,42 @@ pub fn display(schema: &crate::ir::IRSchema, term: &Object) -> String {
 /// The message parameters of `component`, named after its SHACL parameters.
 /// The logical, shape-based and status components name none; the two of
 /// `sh:qualifiedValueShape` are named by the check that reports them.
-pub fn parameters(component: &crate::ir::IRComponent, schema: &crate::ir::IRSchema) -> Parameters {
-    use crate::ir::IRComponent as C;
+pub fn parameters(component: &shacl::ir::IRComponent, schema: &shacl::ir::IRSchema) -> Parameters {
+    use shacl::ir::IRComponent as C;
     let iri = |i: &IriS| display(schema, &Object::Iri(i.clone()));
-    let path = |p: &rudof_rdf::SHACLPath| match p {
-        rudof_rdf::SHACLPath::Predicate { pred } => iri(pred),
+    let path = |p: &rudof_rdf::rdf_core::SHACLPath| match p {
+        rudof_rdf::rdf_core::SHACLPath::Predicate { pred } => iri(pred),
         other => other.to_string(),
     };
-    let iris = |is: &[IriS]| is.iter().map(iri).collect::<Vec<_>>().join(", ");
     let list = |items: Vec<String>| items.join(", ");
     match component {
-        C::Class(cs) => vec![("class", iris(cs))],
-        C::Datatype(ds) => vec![(
-            "datatype",
-            list(ds.iter().map(|d| schema.prefix_map().qualify(d)).collect()),
-        )],
-        C::NodeKind(ks) => vec![("nodeKind", list(ks.iter().map(ToString::to_string).collect()))],
-        C::MinCount(n) => vec![("minCount", n.to_string())],
-        C::MaxCount(n) => vec![("maxCount", n.to_string())],
-        C::MinExclusive(l) => vec![("minExclusive", l.lexical_form())],
-        C::MaxExclusive(l) => vec![("maxExclusive", l.lexical_form())],
-        C::MinInclusive(l) => vec![("minInclusive", l.lexical_form())],
-        C::MaxInclusive(l) => vec![("maxInclusive", l.lexical_form())],
-        C::MinLength(n) => vec![("minLength", n.to_string())],
-        C::MaxLength(n) => vec![("maxLength", n.to_string())],
+        C::Class(c) => vec![("class", display(schema, c.class_rule()))],
+        C::Datatype(d) => vec![("datatype", schema.prefix_map().qualify(d.datatype()))],
+        C::NodeKind(k) => vec![("nodeKind", k.node_kind().to_string())],
+        C::MinCount(n) => vec![("minCount", n.min_count().to_string())],
+        C::MaxCount(n) => vec![("maxCount", n.max_count().to_string())],
+        C::MinExclusive(l) => vec![("minExclusive", l.min_exclusive().lexical_form())],
+        C::MaxExclusive(l) => vec![("maxExclusive", l.max_exclusive().lexical_form())],
+        C::MinInclusive(l) => vec![("minInclusive", l.min_inclusive().lexical_form())],
+        C::MaxInclusive(l) => vec![("maxInclusive", l.max_inclusive().lexical_form())],
+        C::MinLength(n) => vec![("minLength", n.min_length().to_string())],
+        C::MaxLength(n) => vec![("maxLength", n.max_length().to_string())],
         C::Pattern(p) => vec![("pattern", p.pattern().to_string())],
-        C::LanguageIn(ls) => vec![("languageIn", list(ls.iter().map(ToString::to_string).collect()))],
-        C::MinListLength(n) => vec![("minListLength", n.to_string())],
-        C::MaxListLength(n) => vec![("maxListLength", n.to_string())],
-        C::Equals(p) => vec![("equals", path(p))],
-        C::Disjoint(p) => vec![("disjoint", path(p))],
-        C::SubsetOf(p) => vec![("subsetOf", path(p))],
-        C::LessThan(p) => vec![("lessThan", path(p))],
-        C::LessThanOrEquals(p) => vec![("lessThanOrEquals", path(p))],
-        C::HasValue(v) => vec![("hasValue", display(schema, v))],
-        C::In(vs) => vec![("in", list(vs.iter().map(|v| display(schema, v)).collect()))],
-        C::RootClass(cs) => vec![("rootClass", iris(cs))],
-        C::UniqueValuesFor(ps) => vec![("uniqueValuesFor", iris(ps))],
-        C::SingleLine(_)
-        | C::UniqueLang(_)
-        | C::MemberShape(_)
-        | C::UniqueMembers(_)
+        C::LanguageIn(ls) => vec![("languageIn", list(ls.langs().iter().map(ToString::to_string).collect()))],
+        C::Equals(p) => vec![("equals", iri(p.iri()))],
+        C::Disjoint(p) => vec![("disjoint", iri(p.iri()))],
+        C::SubsetOf(p) => vec![("subsetOf", path(p.path()))],
+        C::LessThan(p) => vec![("lessThan", iri(p.iri()))],
+        C::LessThanOrEquals(p) => vec![("lessThanOrEquals", iri(p.iri()))],
+        C::HasValue(v) => vec![("hasValue", display(schema, v.value()))],
+        C::In(vs) => vec![("in", list(vs.values().iter().map(|v| display(schema, v)).collect()))],
+        C::UniqueLang(_)
         | C::NodeByExpression(_)
-        | C::SomeValue(_)
+        | C::Expression(_)
         | C::Or(_)
         | C::And(_)
         | C::Not(_)
         | C::Xone(_)
-        | C::If(_)
         | C::Node(_)
         | C::QualifiedValueShape(_)
         | C::Closed(_)
@@ -253,7 +241,7 @@ pub fn parameters(component: &crate::ir::IRComponent, schema: &crate::ir::IRSche
 /// component, with `{$name}` replaced from `parameters` and `{$value}` from the
 /// value node.
 pub fn result_message(
-    schema: &crate::ir::IRSchema,
+    schema: &shacl::ir::IRSchema,
     author: Option<&MessageMap>,
     component: &IriS,
     parameters: &[(&str, String)],
@@ -261,7 +249,7 @@ pub fn result_message(
 ) -> MessageMap {
     match author {
         Some(author) if !author.messages().is_empty() => author.clone(),
-        _ => schema.messages().render(component, |name| match name {
+        _ => MessageCatalog::builtin().render(component, |name| match name {
             "value" => value.map(|v| display(schema, v)),
             _ => parameters.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()),
         }),

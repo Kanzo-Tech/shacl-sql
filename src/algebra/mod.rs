@@ -43,12 +43,12 @@ pub mod denote;
 pub mod fragment;
 pub mod profile;
 
-use crate::ir::ShapeLabelIdx;
-use crate::types::{MessageMap, Severity};
+use shacl::ir::ShapeLabelIdx;
+use shacl::types::{MessageMap, Severity};
 use rudof_iri::IriS;
-use rudof_rdf::SHACLPath;
-use rudof_rdf::term::Object;
-use rudof_rdf::term::literal::Lang;
+use rudof_rdf::rdf_core::SHACLPath;
+use rudof_rdf::rdf_core::term::Object;
+use rudof_rdf::rdf_core::term::literal::Lang;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 
