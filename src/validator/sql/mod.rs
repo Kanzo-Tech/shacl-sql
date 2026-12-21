@@ -101,6 +101,20 @@ pub async fn validate<E: SqlEngine>(
         .await
 }
 
+/// [`validate`] over triples that spell their nodes by id in the dictionary relation
+/// `dictionary` (see [`triples`]): the same report, the nodes' text read only where needed.
+pub async fn validate_encoded<E: SqlEngine>(
+    schema: &IRSchema,
+    triples: &str,
+    dictionary: &str,
+    focus: Option<&str>,
+    engine: &E,
+) -> Result<ValidationReport, SqlError<E::Error>> {
+    compile(schema, &Triples::new(triples, focus)?.with_dictionary(dictionary)?, &DuckDb)?
+        .run(engine)
+        .await
+}
+
 fn compile<D: Dialect>(schema: &IRSchema, triples: &Triples, dialect: &D) -> Result<SqlPlan, SqlCompileError> {
     let plan = denote(schema, triples.scope().is_some())?;
     let roots: Vec<_> = plan.checks.iter().map(|c| c.rows).collect();

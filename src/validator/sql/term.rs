@@ -1,6 +1,6 @@
 //! RDF terms as SQL values.
 //!
-//! A term is four text columns — kind, lexical form, datatype and language —
+//! A term is five columns — kind, node id, lexical form, datatype and language —
 //! and every comparison the engine makes over them follows RDF/SPARQL
 //! semantics, never SQL typing. Kinds are `I` (IRI), `B` (blank node), `L`
 //! (literal) and `T` (triple term, RDF 1.2); a non-literal has an empty
@@ -11,6 +11,14 @@
 //! is its N-Triples spelling, `<<( s p o )>>`, which
 //! [`TermExpr::triple`] builds from the terms of its parts. Empty strings
 //! rather than `NULL` keep term equality a plain conjunction of `=`.
+//!
+//! The node id is HDT's: with a dictionary (see [`crate::validator::sql::triples`]) an IRI or
+//! blank node is its id there, from 1, and its lexical form is empty; a literal, and every term
+//! without a dictionary, has id 0 and its lexical form. Equality never reads the dictionary; only
+//! what needs a node's text (`sh:pattern`, `sh:minLength`, order, the report) looks it up.
+//! *What would reverse it:* a host whose node text is as cheap to carry as an integer, which
+//! no IRI-keyed graph at UniProt scale is (the human proteome validates in 384 MB of DuckDB-wasm
+//! with ids and needs between 768 MB and 1 GB with IRIs).
 
 use crate::validator::sql::SqlCompileError;
 use crate::validator::sql::ast::{
@@ -35,7 +43,7 @@ pub(crate) const RDF_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-synta
 /// The suffix of each of a term's four columns, `{prefix}_type`, … — SPARQL 1.1
 /// Query Results JSON's names for a term's members (§3.2.2), the language
 /// shortened to `lang` as `xml:lang` is.
-const SUFFIXES: [&str; 4] = ["type", "value", "datatype", "lang"];
+const SUFFIXES: [&str; 5] = ["type", "id", "value", "datatype", "lang"];
 
 /// The text of a term, as the engine stores it: `[kind, lexical, datatype, language]`.
 pub(crate) type EncodedTerm = [String; 4];
@@ -58,7 +66,7 @@ pub(crate) fn encode(term: &Term) -> Result<EncodedTerm, SqlCompileError> {
     })
 }
 
-/// Encodes a shapes-graph value (`sh:hasValue`, `sh:in`, a bound...).
+/// Encodes a shapes-graph value (`sh:hasValue`, `sh:in`, a bound...); [`crate::validator::sql::triples::Triples::constant`] makes it a term.
 pub(crate) fn encode_object(object: &Object) -> Result<EncodedTerm, SqlCompileError> {
     encode(&Term::from(object.clone()))
 }
@@ -98,10 +106,12 @@ fn concat(parts: Vec<Expr>) -> Expr {
         .unwrap_or_else(|| string(""))
 }
 
-/// A term as four SQL expressions.
+/// A term as five SQL expressions.
 #[derive(Debug, Clone)]
 pub(crate) struct TermExpr {
     pub kind: Expr,
+    /// The node's dictionary id, 0 for a literal or a term spelled out in `lex`.
+    pub id: Expr,
     pub lex: Expr,
     pub datatype: Expr,
     pub lang: Expr,
@@ -110,27 +120,27 @@ pub(crate) struct TermExpr {
 impl TermExpr {
     /// The term held in `alias.{prefix}_k`, … columns.
     pub(crate) fn columns(alias: &str, prefix: &str) -> Self {
-        let [kind, lex, datatype, lang] = SUFFIXES.map(|s| col(alias, &format!("{prefix}_{s}")));
+        let [kind, id, lex, datatype, lang] = SUFFIXES.map(|s| col(alias, &format!("{prefix}_{s}")));
         Self {
             kind,
+            id,
             lex,
             datatype,
             lang,
         }
     }
 
+    /// A term spelled out, id 0: a literal, or a node where there is no dictionary.
     pub(crate) fn constant(encoded: &EncodedTerm) -> Self {
         Self {
             kind: string(&encoded[0]),
+            id: number(0),
             lex: string(&encoded[1]),
             datatype: string(&encoded[2]),
             lang: string(&encoded[3]),
         }
     }
 
-    pub(crate) fn object(object: &Object) -> Result<Self, SqlCompileError> {
-        Ok(Self::constant(&encode_object(object)?))
-    }
 
     /// The triple term `<<( s p o )>>`: its lexical form is the N-Triples
     /// spelling oxrdf prints, so a triple term built here is the same term as
@@ -138,6 +148,7 @@ impl TermExpr {
     pub(crate) fn triple(s: &TermExpr, p: &IriS, o: &TermExpr) -> Self {
         Self {
             kind: string(TRIPLE),
+            id: number(0),
             lex: concat(vec![
                 string("<<( "),
                 s.ntriples(),
@@ -192,30 +203,37 @@ impl TermExpr {
     pub(crate) fn null() -> Self {
         Self {
             kind: null(),
+            id: null(),
             lex: null(),
             datatype: null(),
             lang: null(),
         }
     }
 
-    /// Projects the term as `{prefix}_type`, `{prefix}_value`,
+    /// Projects the term as `{prefix}_type`, `{prefix}_id`, `{prefix}_value`,
     /// `{prefix}_datatype` and `{prefix}_lang`.
     pub(crate) fn items(&self, prefix: &str) -> Vec<SelectItem> {
-        [&self.kind, &self.lex, &self.datatype, &self.lang]
+        self.parts()
             .into_iter()
             .zip(SUFFIXES)
-            .map(|(e, s)| item(e.clone(), &format!("{prefix}_{s}")))
+            .map(|(e, s)| item(e, &format!("{prefix}_{s}")))
             .collect()
+    }
+
+    /// The five expressions, in column order: what a `GROUP BY` of the term lists.
+    pub(crate) fn parts(&self) -> [Expr; 5] {
+        [
+            self.kind.clone(),
+            self.id.clone(),
+            self.lex.clone(),
+            self.datatype.clone(),
+            self.lang.clone(),
+        ]
     }
 
     /// RDF term equality.
     pub(crate) fn same(&self, other: &TermExpr) -> Expr {
-        and_all([
-            eq(self.kind.clone(), other.kind.clone()),
-            eq(self.lex.clone(), other.lex.clone()),
-            eq(self.datatype.clone(), other.datatype.clone()),
-            eq(self.lang.clone(), other.lang.clone()),
-        ])
+        and_all(self.parts().into_iter().zip(other.parts()).map(|(a, b)| eq(a, b)))
     }
 
     pub(crate) fn is_kind(&self, kind: &str) -> Expr {

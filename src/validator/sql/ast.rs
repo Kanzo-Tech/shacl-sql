@@ -138,6 +138,11 @@ pub fn not(expr: Expr) -> Expr {
     }))
 }
 
+/// `e IS NULL`.
+pub fn is_null(e: Expr) -> Expr {
+    Expr::IsNull(Box::new(e))
+}
+
 pub fn is_not_null(expr: Expr) -> Expr {
     Expr::IsNotNull(Box::new(expr))
 }
@@ -166,6 +171,11 @@ pub fn exists(query: Query) -> Expr {
         subquery: Box::new(query),
         negated: false,
     }
+}
+
+/// `(query)`, a scalar subquery.
+pub fn scalar(query: Query) -> Expr {
+    Expr::Subquery(Box::new(query))
 }
 
 /// `CASE WHEN c1 THEN r1 ... ELSE e END`; just `e` without branches.

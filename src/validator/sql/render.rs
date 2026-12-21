@@ -1,7 +1,7 @@
 //! The SQL interpretation of a [`Plan`]: a temporary table per shared
 //! relation, then one query with a branch per check.
 //!
-//! A relation's columns follow its [`Sort`], each term spread over the four
+//! A relation's columns follow its [`Sort`], each term spread over the five
 //! columns of [`crate::validator::sql::term`]: `f_*` for the focus, `v_*` for
 //! the value, `p` for a triple's predicate and `path` for a row's path
 //! override. A relation several consumers read is a `CREATE TEMPORARY TABLE`,
@@ -236,8 +236,9 @@ where
     pub(crate) fn checks(&self, checks: &[Check]) -> Result<Query, SqlCompileError> {
         let mut selects = Vec::with_capacity(checks.len());
         for (index, check) in checks.iter().enumerate() {
-            let f = TermExpr::columns("r", "f");
-            let v = TermExpr::columns("r", "v");
+            // The report spells every node out: the dictionary is read for these rows alone.
+            let f = self.triples.spelled(&TermExpr::columns("r", "f"));
+            let v = self.triples.spelled(&TermExpr::columns("r", "v"));
             let projection = vec![
                 item(string(&index.to_string()), RESULT_COLUMNS[0]),
                 item(f.kind, RESULT_COLUMNS[1]),
@@ -293,7 +294,7 @@ where
             Op::Constants(nodes) => {
                 let mut bodies = Vec::new();
                 for node in nodes {
-                    bodies.push(SelectBuilder::new(TermExpr::object(node)?.items("f")).into_set_expr());
+                    bodies.push(SelectBuilder::new(self.triples.object(node)?.items("f")).into_set_expr());
                 }
                 match union_all_of(bodies, true) {
                     Some(body) => query(body),
@@ -435,7 +436,7 @@ where
                 let counts = SelectBuilder::new(projection)
                     .from(self.from(*pairs, "a")?)
                     .filter(self.pred(counted, &Scope::new("a"))?)
-                    .group_by(vec![f.kind, f.lex, f.datatype, f.lang])
+                    .group_by(f.parts().to_vec())
                     .into_query();
                 let n = function("COALESCE", vec![col("c", "n"), number(0)]);
                 SelectBuilder::new(row(&x("F"), &TermExpr::null(), null()))
@@ -447,14 +448,14 @@ where
             Op::Duplicates { pairs, key } => {
                 // One row per focus node and key held by more than one value.
                 let (f, value) = (x("a"), v("a"));
-                let mut group = vec![f.kind.clone(), f.lex.clone(), f.datatype.clone(), f.lang.clone()];
+                let mut group = f.parts().to_vec();
                 let held = match key {
                     Key::Lang => {
                         group.push(function("LOWER", vec![value.lang.clone()]));
                         and(value.is_kind(LITERAL), not_eq(value.lang, string("")))
                     },
                     Key::Term => {
-                        group.extend([value.kind, value.lex, value.datatype, value.lang]);
+                        group.extend(value.parts());
                         boolean(true)
                     },
                 };
@@ -480,7 +481,7 @@ where
                     let class = TermExpr::columns("ty", "o");
                     let by_class = or_all(by_type.iter().map(|(class_iri, properties)| {
                         and(
-                            class.same(&TermExpr::constant(&[
+                            class.same(&self.triples.constant(&[
                                 IRI.to_owned(),
                                 class_iri.as_str().to_owned(),
                                 String::new(),
@@ -529,8 +530,12 @@ where
                     .ok_or_else(|| internal("the column O outside a pair join"))?,
                 "v",
             ),
-            AExpr::Const(object) => TermExpr::object(object)?,
-            AExpr::Triple(s, p, o) => TermExpr::triple(&self.expr(s, scope)?, p, &self.expr(o, scope)?),
+            AExpr::Const(object) => self.triples.object(object)?,
+            AExpr::Triple(s, p, o) => TermExpr::triple(
+                &self.triples.spelled(&self.expr(s, scope)?),
+                p,
+                &self.triples.spelled(&self.expr(o, scope)?),
+            ),
         })
     }
 
@@ -582,20 +587,20 @@ where
                 and_all([t.is_kind(LITERAL), not_eq(t.lang, string("")), any])
             },
             Pred::Regex(e, pattern, flags) => {
-                let t = self.expr(e, scope)?;
+                let t = self.triples.spelled(&self.expr(e, scope)?);
                 let matches = self.dialect.regex_match(t.lex.clone(), pattern, flags.as_deref())?;
                 and(t.is_not_kind(BLANK), known_true(matches))
             },
             Pred::StrLen(e, op, n) => {
-                let t = self.expr(e, scope)?;
+                let t = self.triples.spelled(&self.expr(e, scope)?);
                 let holds = compare(self.dialect.char_length(t.lex.clone()), binary(*op), number(*n));
                 and(t.is_not_kind(BLANK), known_true(holds))
             },
             Pred::Compare(a, op, b) => known_true(compare_terms(
                 self.dialect,
-                &self.expr(a, scope)?,
+                &self.triples.spelled(&self.expr(a, scope)?),
                 binary(*op),
-                &self.expr(b, scope)?,
+                &self.triples.spelled(&self.expr(b, scope)?),
             )?),
             Pred::Same(a, b) => self.expr(a, scope)?.same(&self.expr(b, scope)?),
             Pred::Member(e, r) => exists(

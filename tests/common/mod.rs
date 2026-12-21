@@ -4,10 +4,18 @@
 use rudof_rdf::rdf_impl::OxigraphInMemory;
 use shacl::ir::IRSchema;
 use shacl_sql::validator::report::ValidationReport;
-use shacl_sql::validator::sql::{DuckDbEngine, validate};
+use shacl_sql::validator::sql::{DuckDbEngine, validate, validate_encoded};
 
+/// With `SHACL_SQL_ENCODED` set, the nodes are spelled by their ids in a dictionary.
 pub fn validate_with_duckdb(data: &OxigraphInMemory, schema: &IRSchema) -> Result<ValidationReport, String> {
     let engine = DuckDbEngine::in_memory().map_err(|e| e.to_string())?;
+    if std::env::var_os("SHACL_SQL_ENCODED").is_some() {
+        engine
+            .load_triples_encoded("triples", "dictionary", data)
+            .map_err(|e| e.to_string())?;
+        return futures::executor::block_on(validate_encoded(schema, "triples", "dictionary", None, &engine))
+            .map_err(|e| e.to_string());
+    }
     engine.load_triples("triples", data).map_err(|e| e.to_string())?;
     futures::executor::block_on(validate(schema, "triples", None, &engine)).map_err(|e| e.to_string())
 }
