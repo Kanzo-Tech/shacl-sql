@@ -1,0 +1,26 @@
+[package]
+name = "shacl_sql"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["sql"]
+sql = ["dep:sqlparser"]
+duckdb = ["sql", "dep:duckdb"]
+
+[dependencies]
+shacl = "=0.3.50"
+rudof_rdf = "=0.3.50"
+rudof_iri = "=0.3.50"
+prefixmap = "=0.3.50"
+itertools = "0.14"
+oxrdf = { version = "0.3.0", features = ["oxsdatatypes", "rdf-12"] }
+petgraph = "0.8"
+serde = { version = "1", features = ["derive"] }
+sqlparser = { version = "0.63", default-features = false, features = ["std"], optional = true }
+thiserror = "2.0"
+tracing = "0.1"
+indexmap = "2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+duckdb = { version = "1.10502", features = ["bundled"], optional = true }
