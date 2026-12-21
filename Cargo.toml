@@ -9,8 +9,8 @@ sql = ["dep:sqlparser"]
 duckdb = ["sql", "dep:duckdb"]
 
 [dependencies]
-shacl = "=0.3.50"
-rudof_rdf = "=0.3.50"
+shacl = { version = "=0.3.50", default-features = false }
+rudof_rdf = { version = "=0.3.50", default-features = false }
 rudof_iri = "=0.3.50"
 prefixmap = "=0.3.50"
 itertools = "0.14"
@@ -24,3 +24,12 @@ indexmap = "2"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 duckdb = { version = "1.10502", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+shacl_sql = { path = ".", features = ["duckdb"] }
+rudof_rdf = "=0.3.50"
+oxrdf = { version = "0.3.0", features = ["oxsdatatypes", "rdf-12"] }
+serde_json = "1.0"
+include_dir = "0.7"
+proptest = { version = "1.11.0", default-features = false, features = ["std", "bit-set"] }
+futures = "0.3"

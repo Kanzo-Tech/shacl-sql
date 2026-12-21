@@ -79,7 +79,7 @@ pub fn sparql_compare(a: &Object, b: &Object) -> Option<std::cmp::Ordering> {
 }
 
 fn literal_compare(a: &ConcreteLiteral, b: &ConcreteLiteral) -> Option<std::cmp::Ordering> {
-    if let (Some(a), Some(b)) = (a.numeric_value(), b.numeric_value()) {
+    if let (Some(a), Some(b)) = (numeric(a), numeric(b)) {
         return a.partial_cmp(&b);
     }
     match (a, b) {
@@ -95,4 +95,20 @@ fn literal_compare(a: &ConcreteLiteral, b: &ConcreteLiteral) -> Option<std::cmp:
         ) if dx == dy => Some(x.cmp(y)),
         _ => None,
     }
+}
+
+/// The value of a well-formed literal of an XSD numeric type. rudof's own
+/// reading leaves `xsd:int` out.
+fn numeric(lit: &ConcreteLiteral) -> Option<rudof_rdf::rdf_core::term::literal::NumericLiteral> {
+    lit.numeric_value().or_else(|| match lit {
+        ConcreteLiteral::DatatypeLiteral { lexical_form, datatype }
+            if datatype.to_string().trim_matches(|c| c == '<' || c == '>') == "http://www.w3.org/2001/XMLSchema#int" =>
+        {
+            lexical_form
+                .parse::<i32>()
+                .ok()
+                .map(|n| rudof_rdf::rdf_core::term::literal::NumericLiteral::Integer(i128::from(n)))
+        },
+        _ => None,
+    })
 }

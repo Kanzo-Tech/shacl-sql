@@ -286,6 +286,23 @@ ex:T{i} a sh:NodeShape ; sh:class ex:K{i} ; sh:property [ sh:path ex:t{i} ; sh:m
     }
 
     #[test]
+    fn one_shapes_graph_compiles_to_one_set_of_statements() {
+        let shapes = shapes();
+        let canon = |s: Vec<String>| {
+            let mut s: Vec<String> = s.join("\n").split(|c: char| c.is_whitespace()).map(|w| {
+                // blank-node labels and shape numbers differ between parses
+                if w.contains("_:") || w.contains("shacl_") { "X".to_owned() } else { w.to_owned() }
+            }).collect();
+            s.sort();
+            s
+        };
+        let first = canon(script(&shapes));
+        for _ in 0..8 {
+            assert!(canon(script(&shapes)) == first, "different statements, beyond their order");
+        }
+    }
+
+    #[test]
     fn one_shapes_graph_compiles_to_one_script() {
         let shapes = shapes();
         let first = script(&shapes);
