@@ -32,7 +32,8 @@ use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, LITERAL, TRIPLE, Term
 use crate::validator::sql::triples::{PREDICATE_COLUMN, Triples};
 use rudof_rdf::rdf_core::vocabs::RdfVocab;
 use sqlparser::ast::{BinaryOperator, Expr, Query, SelectItem, SetExpr, TableFactor};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The deepest a statement nests the subqueries of inline relations: a
@@ -141,6 +142,17 @@ pub(crate) struct Renderer<'a, D: ?Sized> {
     /// connection (a validation that overlaps another, or one whose teardown
     /// never ran) never meet on a table.
     run: u64,
+    /// The columns a predicate being rendered reads a node's text of, `(alias, prefix)`: each is
+    /// one join of the dictionary under [`spelling`], added by [`Self::filter`], where a scalar
+    /// lookup per mention made the engine scan the dictionary once for each (forty-five times in
+    /// one `sh:minInclusive` of the UniProt shapes, every vertex table each time).
+    /// `None` outside a filter, where a node is spelled by a lookup.
+    spelled: RefCell<Option<BTreeSet<(String, String)>>>,
+}
+
+/// The alias of the dictionary's join that spells the node in `alias`'s `prefix` columns.
+fn spelling(alias: &str, prefix: &str) -> String {
+    format!("{alias}_{prefix}_text")
 }
 
 /// The number of the next script; one counter for the process, so every
@@ -159,6 +171,7 @@ where
             named: vec![false; plan.len()],
             inline: (0..plan.len()).map(|_| Cell::new(None)).collect(),
             run: RUNS.fetch_add(1, Ordering::Relaxed),
+            spelled: RefCell::default(),
         }
     }
 
@@ -232,32 +245,88 @@ where
     }
 
     /// The query of the rows of every check under the public
-    /// [`RESULT_COLUMNS`], tagged with the check's index, as one `UNION ALL`.
-    pub(crate) fn checks(&self, checks: &[Check]) -> Result<Query, SqlCompileError> {
+    /// [`RESULT_COLUMNS`], tagged with the check's index, as one `UNION ALL`; and the tables the
+    /// script creates for it first.
+    ///
+    /// Where nodes are ids, each check's rows are a table of their own, and the report spells
+    /// the nodes of those rows alone: the dictionary is read by a semi-join that the few ids of
+    /// the results drive. Its join in one query of every check held the whole dictionary in
+    /// memory for each (3.8 GB for the UniProt shapes on the human proteome, which then fit
+    /// nowhere under 2 GB). What would reverse it: an engine that plans that join from the small
+    /// side on its own.
+    pub(crate) fn checks(&self, checks: &[Check]) -> Result<(Vec<(String, Query)>, Query), SqlCompileError> {
+        let dictionary = self.triples.dictionary_factor("d").is_some();
+        let mut tables = Vec::new();
         let mut selects = Vec::with_capacity(checks.len());
         for (index, check) in checks.iter().enumerate() {
-            // The report spells every node out: the dictionary is read for these rows alone.
-            let f = self.triples.spelled(&TermExpr::columns("r", "f"));
-            let v = self.triples.spelled(&TermExpr::columns("r", "v"));
-            let projection = vec![
-                item(string(&index.to_string()), RESULT_COLUMNS[0]),
-                item(f.kind, RESULT_COLUMNS[1]),
-                item(f.lex, RESULT_COLUMNS[2]),
-                item(f.datatype, RESULT_COLUMNS[3]),
-                item(f.lang, RESULT_COLUMNS[4]),
-                item(v.kind, RESULT_COLUMNS[5]),
-                item(v.lex, RESULT_COLUMNS[6]),
-                item(v.datatype, RESULT_COLUMNS[7]),
-                item(v.lang, RESULT_COLUMNS[8]),
-                item(col("r", PATH_COLUMN), RESULT_COLUMNS[9]),
-            ];
-            selects.push(
-                SelectBuilder::new(projection)
-                    .from(self.from(check.rows, "r")?)
-                    .into_set_expr(),
-            );
+            let f = TermExpr::columns("r", "f");
+            let v = TermExpr::columns("r", "v");
+            let mut projection = vec![item(string(&index.to_string()), RESULT_COLUMNS[0])];
+            projection.extend(f.items("f"));
+            projection.extend(v.items("v"));
+            projection.push(item(col("r", PATH_COLUMN), RESULT_COLUMNS[9]));
+            let select = SelectBuilder::new(projection).from(self.from(check.rows, "r")?);
+            if dictionary {
+                let name = format!("shacl_{}_check{index}", self.run);
+                tables.push((name.clone(), select.into_query()));
+                selects.push(SelectBuilder::new(vec![SelectItem::Wildcard(Default::default())])
+                    .from(cte_ref(&name, "r"))
+                    .into_set_expr());
+            } else {
+                selects.push(select.into_set_expr());
+            }
         }
-        Ok(query(union_all_of(selects, true).unwrap_or_else(no_results)))
+        let Some(rows) = union_all_of(selects, true) else {
+            return Ok((tables, query(no_results())));
+        };
+        let (mut f, mut v) = (TermExpr::columns("r", "f"), TermExpr::columns("r", "v"));
+        let mut joins = Vec::new();
+        if dictionary {
+            // The text of the nodes the rows hold, and of no other.
+            let held = query(union(
+                SelectBuilder::new(vec![item(col("r", "f_id"), "id")])
+                    .from(derived(query(rows.clone()), "r"))
+                    .into_set_expr(),
+                SelectBuilder::new(vec![item(col("r", "v_id"), "id")])
+                    .from(derived(query(rows.clone()), "r"))
+                    .into_set_expr(),
+                false,
+            ));
+            let text = format!("shacl_{}_text", self.run);
+            tables.push((
+                text.clone(),
+                SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
+                    .from(self.triples.dictionary_factor("d").expect("checked"))
+                    .filter(Expr::InSubquery {
+                        expr: Box::new(col("d", "id")),
+                        subquery: Box::new(held),
+                        negated: false,
+                    })
+                    .into_query(),
+            ));
+            let spelled = |t: &TermExpr, d: &str| case(vec![(eq(t.id.clone(), number(0)), t.lex.clone())], col(d, "value"));
+            f.lex = spelled(&f, "df");
+            v.lex = spelled(&v, "dv");
+            joins.push(left_join(cte_ref(&text, "df"), eq(col("df", "id"), col("r", "f_id"))));
+            joins.push(left_join(cte_ref(&text, "dv"), eq(col("dv", "id"), col("r", "v_id"))));
+        }
+        let projection = vec![
+            item(col("r", RESULT_COLUMNS[0]), RESULT_COLUMNS[0]),
+            item(f.kind, RESULT_COLUMNS[1]),
+            item(f.lex, RESULT_COLUMNS[2]),
+            item(f.datatype, RESULT_COLUMNS[3]),
+            item(f.lang, RESULT_COLUMNS[4]),
+            item(v.kind, RESULT_COLUMNS[5]),
+            item(v.lex, RESULT_COLUMNS[6]),
+            item(v.datatype, RESULT_COLUMNS[7]),
+            item(v.lang, RESULT_COLUMNS[8]),
+            item(col("r", PATH_COLUMN), RESULT_COLUMNS[9]),
+        ];
+        let mut report = SelectBuilder::new(projection).from(derived(query(rows), "r"));
+        for j in joins {
+            report = report.join(j);
+        }
+        Ok((tables, report.into_query()))
     }
 
     /// The rows of the triples relation that are triples of `fragment`.
@@ -388,9 +457,12 @@ where
                     .join(join(self.from(*step, "s")?, v("c").same(&x("s"))));
                 query(union(seed.into_set_expr(), more.into_set_expr(), false))
             },
-            Op::Filter(r, pred) => SelectBuilder::new(items(sort, "a"))
-                .from(self.from(*r, "a")?)
-                .filter(self.pred(pred, &Scope::new("a"))?)
+            Op::Filter(r, pred) => self
+                .filter(
+                    SelectBuilder::new(items(sort, "a")).from(self.from(*r, "a")?),
+                    pred,
+                    &Scope::new("a"),
+                )?
                 .into_query(),
             Op::PairRows { pairs, with_value } => {
                 let value = if *with_value { v("a") } else { TermExpr::null() };
@@ -433,9 +505,12 @@ where
                 let f = x("a");
                 let mut projection = f.items("f");
                 projection.push(item(count_star(), "n"));
-                let counts = SelectBuilder::new(projection)
-                    .from(self.from(*pairs, "a")?)
-                    .filter(self.pred(counted, &Scope::new("a"))?)
+                let counts = self
+                    .filter(
+                        SelectBuilder::new(projection).from(self.from(*pairs, "a")?),
+                        counted,
+                        &Scope::new("a"),
+                    )?
                     .group_by(f.parts().to_vec())
                     .into_query();
                 let n = function("COALESCE", vec![col("c", "n"), number(0)]);
@@ -511,13 +586,71 @@ where
                     row: "a",
                     other: Some("o"),
                 };
-                SelectBuilder::new(pair(&x("a"), &v("a")))
-                    .from(self.from(*left, "a")?)
-                    .join(join(self.from(*right, "o")?, x("o").same(&x("a"))))
-                    .filter(self.pred(pred, &scope)?)
-                    .into_query()
+                self.filter(
+                    SelectBuilder::new(pair(&x("a"), &v("a")))
+                        .from(self.from(*left, "a")?)
+                        .join(join(self.from(*right, "o")?, x("o").same(&x("a")))),
+                    pred,
+                    &scope,
+                )?
+                .into_query()
             },
         })
+    }
+
+    /// `t` with its node's text in `lex` ([`Triples::spelled`]); a node of a row's columns is read
+    /// from the join of the dictionary [`Self::filter`] adds for it.
+    fn spell(&self, t: &TermExpr) -> TermExpr {
+        let column = match &t.id {
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                parts[1].value.strip_suffix("_id").map(|prefix| (parts[0].value.clone(), prefix.to_owned()))
+            },
+            _ => None,
+        };
+        let filtering = self.spelled.borrow().is_some();
+        match (column, self.triples.dictionary_factor("d")) {
+            (Some((alias, prefix)), Some(_)) if filtering => {
+                let mut out = t.clone();
+                out.lex = case(
+                    vec![(eq(t.id.clone(), number(0)), t.lex.clone())],
+                    col(&spelling(&alias, &prefix), "value"),
+                );
+                if let Some(spelled) = self.spelled.borrow_mut().as_mut() {
+                    spelled.insert((alias, prefix));
+                }
+                out
+            },
+            _ => self.triples.spelled(t),
+        }
+    }
+
+    /// `select` filtered by `pred`, read in `scope`, with the joins of the dictionary that spell
+    /// the nodes it reads the text of.
+    fn filter(&self, mut select: SelectBuilder, pred: &Pred, scope: &Scope) -> Result<SelectBuilder, SqlCompileError> {
+        let outer = self.spelled.replace(Some(BTreeSet::new()));
+        let condition = self.pred(pred, scope);
+        let spelled = self.spelled.replace(outer).unwrap_or_default();
+        for (alias, prefix) in spelled {
+            let name = spelling(&alias, &prefix);
+            let id = format!("{prefix}_id");
+            // The text of the nodes the relation holds, and of no other: a semi-join its ids
+            // drive, where a join of the whole dictionary held all of it in memory.
+            let mut text = SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
+                .from(self.triples.dictionary_factor("d").expect("spelled only with a dictionary"));
+            if let Some(relation) = select.relation(&alias) {
+                text = text.filter(Expr::InSubquery {
+                    expr: Box::new(col("d", "id")),
+                    subquery: Box::new(
+                        SelectBuilder::new(vec![SelectItem::UnnamedExpr(col(&alias, &id))])
+                            .from(relation.clone())
+                            .into_query(),
+                    ),
+                    negated: false,
+                });
+            }
+            select = select.join(left_join(derived(text.into_query(), &name), eq(col(&name, "id"), col(&alias, &id))));
+        }
+        Ok(select.filter(condition?))
     }
 
     fn expr(&self, e: &AExpr, scope: &Scope) -> Result<TermExpr, SqlCompileError> {
@@ -532,9 +665,9 @@ where
             ),
             AExpr::Const(object) => self.triples.object(object)?,
             AExpr::Triple(s, p, o) => TermExpr::triple(
-                &self.triples.spelled(&self.expr(s, scope)?),
+                &self.spell(&self.expr(s, scope)?),
                 p,
-                &self.triples.spelled(&self.expr(o, scope)?),
+                &self.spell(&self.expr(o, scope)?),
             ),
         })
     }
@@ -587,20 +720,20 @@ where
                 and_all([t.is_kind(LITERAL), not_eq(t.lang, string("")), any])
             },
             Pred::Regex(e, pattern, flags) => {
-                let t = self.triples.spelled(&self.expr(e, scope)?);
+                let t = self.spell(&self.expr(e, scope)?);
                 let matches = self.dialect.regex_match(t.lex.clone(), pattern, flags.as_deref())?;
                 and(t.is_not_kind(BLANK), known_true(matches))
             },
             Pred::StrLen(e, op, n) => {
-                let t = self.triples.spelled(&self.expr(e, scope)?);
+                let t = self.spell(&self.expr(e, scope)?);
                 let holds = compare(self.dialect.char_length(t.lex.clone()), binary(*op), number(*n));
                 and(t.is_not_kind(BLANK), known_true(holds))
             },
             Pred::Compare(a, op, b) => known_true(compare_terms(
                 self.dialect,
-                &self.triples.spelled(&self.expr(a, scope)?),
+                &self.spell(&self.expr(a, scope)?),
                 binary(*op),
-                &self.triples.spelled(&self.expr(b, scope)?),
+                &self.spell(&self.expr(b, scope)?),
             )?),
             Pred::Same(a, b) => self.expr(a, scope)?.same(&self.expr(b, scope)?),
             Pred::Member(e, r) => exists(

@@ -34,6 +34,7 @@
 
 mod ast;
 mod dialect;
+mod mapping;
 #[cfg(all(feature = "duckdb", not(target_family = "wasm")))]
 mod duckdb_host;
 mod plan;
@@ -44,6 +45,7 @@ mod triples;
 #[cfg(all(feature = "duckdb", not(target_family = "wasm")))]
 pub use duckdb_host::{DuckDbEngine, DuckDbLoadError};
 pub use plan::{Row, SqlEngine, SqlError};
+pub use mapping::{Mapping, NodeRef, Object, PropertyMap, Spec, Vertex};
 pub use render::RESULT_COLUMNS;
 
 use crate::algebra::{self, DenoteError, Plan, Unchecked, denote};
@@ -115,13 +117,36 @@ pub async fn validate_encoded<E: SqlEngine>(
         .await
 }
 
+/// [`validate`] over a property graph read through its RDF mapping: no triples relation, a
+/// node is its vertex id, and its IRI is read only where needed (see [`Mapping`]).
+pub async fn validate_mapped<E: SqlEngine>(
+    schema: &IRSchema,
+    mapping: Mapping,
+    focus: Option<&str>,
+    engine: &E,
+) -> Result<ValidationReport, SqlError<E::Error>> {
+    compile(schema, &Triples::mapped(mapping, focus)?, &DuckDb)?.run(engine).await
+}
+
+/// The script [`validate_mapped`] runs, rendered: the setup, the statements and the teardown.
+pub fn script_mapped(schema: &IRSchema, mapping: Mapping) -> Result<Vec<String>, SqlCompileError> {
+    let plan = compile(schema, &Triples::mapped(mapping, None)?, &DuckDb)?;
+    Ok(plan.setup.into_iter().chain(plan.statements).chain(plan.teardown).collect())
+}
+
 fn compile<D: Dialect>(schema: &IRSchema, triples: &Triples, dialect: &D) -> Result<SqlPlan, SqlCompileError> {
     let plan = denote(schema, triples.scope().is_some())?;
     let roots: Vec<_> = plan.checks.iter().map(|c| c.rows).collect();
     let mut renderer = Renderer::new(&plan, triples, dialect);
-    let tables = renderer.tables(&roots)?;
-    let query = Statement::Query(Box::new(renderer.checks(&plan.checks)?));
-    Ok(script(schema, plan, &tables, &[query], dialect))
+    let mut tables = renderer.tables(&roots)?;
+    let (reports, query) = renderer.checks(&plan.checks)?;
+    tables.extend(reports);
+    let query = Statement::Query(Box::new(query));
+    // Rendering has named every constant: their lookup goes first.
+    if let Some(constants) = triples.constants() {
+        tables.insert(0, constants);
+    }
+    Ok(script(schema, plan, triples.view(), &tables, &[query], dialect))
 }
 
 /// Writes the Shape Fragment of the data in the relation `triples` under
@@ -166,7 +191,7 @@ fn compile_fragment<D: Dialect>(
         Some(_) => vec![root, nodes],
         None => vec![root],
     };
-    let tables = renderer.tables(&roots)?;
+    let mut tables = renderer.tables(&roots)?;
     let create = |name: &str, body: Query| -> Result<Statement, SqlCompileError> {
         Ok(Statement::CreateTable(
             CreateTableBuilder::new(ast::delimited(&relation(name)?))
@@ -179,28 +204,38 @@ fn compile_fragment<D: Dialect>(
     if let Some(conforming) = conforming {
         statements.push(create(conforming, renderer.subjects(nodes)?)?);
     }
-    Ok(script(schema, plan, &tables, &statements, dialect))
+    if let Some(constants) = triples.constants() {
+        tables.insert(0, constants);
+    }
+    Ok(script(schema, plan, triples.view(), &tables, &statements, dialect))
 }
 
-/// The script of `plan`: its tables, then `statements`, then their teardown.
+/// The script of `plan`: the view, its tables, then `statements`, then their teardown.
 fn script<D: Dialect>(
     schema: &IRSchema,
     mut plan: Plan,
+    view: Option<(String, Query)>,
     tables: &[(String, Query)],
     statements: &[Statement],
     dialect: &D,
 ) -> SqlPlan {
     let table = |name: &str| ObjectName::from(vec![Ident::with_quote('"', name)]);
+    let views = view.iter().map(|(name, body)| {
+        format!(
+            "CREATE TEMPORARY VIEW \"{name}\" AS {}",
+            dialect.render(&Statement::Query(Box::new(body.clone())))
+        )
+    });
+    let drop_views = view.iter().map(|(name, _)| format!("DROP VIEW IF EXISTS \"{name}\""));
     SqlPlan {
-        setup: tables
-            .iter()
-            .map(|(name, body)| {
+        setup: views
+            .chain(tables.iter().map(|(name, body)| {
                 let create = CreateTableBuilder::new(table(name))
                     .temporary(true)
                     .query(Some(Box::new(body.clone())))
                     .build();
                 dialect.render(&Statement::CreateTable(create))
-            })
+            }))
             .collect(),
         statements: statements.iter().map(|s| dialect.render(s)).collect(),
         teardown: tables
@@ -218,6 +253,7 @@ fn script<D: Dialect>(
                     table: None,
                 })
             })
+            .chain(drop_views)
             .collect(),
         checks: std::mem::take(&mut plan.checks),
         unchecked: std::mem::take(&mut plan.unchecked),

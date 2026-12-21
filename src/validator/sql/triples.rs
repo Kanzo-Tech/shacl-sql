@@ -36,6 +36,10 @@ use crate::validator::sql::ast::{
 };
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, TermExpr, encode_object};
 use rudof_rdf::rdf_core::term::Object;
+use crate::validator::sql::mapping::Mapping;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use rudof_iri::IriS;
 use rudof_rdf::rdf_core::vocabs::{RdfVocab, RdfsVocab};
 use sqlparser::ast::{ObjectName, Query, SelectItem, TableFactor};
@@ -66,9 +70,27 @@ pub(crate) fn relation(name: &str) -> Result<ObjectName, SqlCompileError> {
 /// focus nodes validation is restricted to, if any.
 #[derive(Debug, Clone)]
 pub(crate) struct Triples {
-    table: ObjectName,
+    source: Source,
     focus: Option<ObjectName>,
     dictionary: Option<ObjectName>,
+    /// The IRIs the shapes name, in a mapped graph: looked up in the dictionary once, by one
+    /// table of the script ([`Self::constants`]), and not once per reference.
+    named: RefCell<BTreeSet<String>>,
+    /// That table's name.
+    constants_name: String,
+    /// The name of the view of a mapped graph's dictionary ([`Self::view`]): one definition
+    /// the script reads by name, where inlining its union of every vertex table into each
+    /// lookup made the report query megabytes long.
+    dictionary_name: String,
+}
+
+static CONSTANT_TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// Where the triples are: one relation, or a property graph read through its mapping.
+#[derive(Debug, Clone)]
+enum Source {
+    Table(ObjectName),
+    Mapping(Mapping),
 }
 
 impl Triples {
@@ -77,10 +99,68 @@ impl Triples {
     /// whose `s_type, s_id, s_value` are nodes, spelled as the triples' subjects.
     pub(crate) fn new(table: &str, focus: Option<&str>) -> Result<Self, SqlCompileError> {
         Ok(Self {
-            table: relation(table)?,
+            source: Source::Table(relation(table)?),
             focus: focus.map(relation).transpose()?,
             dictionary: None,
+            named: RefCell::default(),
+            constants_name: String::new(),
+            dictionary_name: String::new(),
         })
+    }
+
+    /// The property graph `mapping` describes, its nodes spelled by their vertex ids.
+    pub(crate) fn mapped(mapping: Mapping, focus: Option<&str>) -> Result<Self, SqlCompileError> {
+        // Every reference is checked here, so that no later read fails.
+        mapping.dictionary()?;
+        mapping.triples(None, &derived(mapping.dictionary()?, "d"))?;
+        let n = CONSTANT_TABLES.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            source: Source::Mapping(mapping),
+            focus: focus.map(relation).transpose()?,
+            dictionary: None,
+            named: RefCell::default(),
+            constants_name: format!("shacl_nodes_{n}"),
+            dictionary_name: format!("shacl_dictionary_{n}"),
+        })
+    }
+
+    /// The view of a mapped graph's dictionary, `id, value`, for the script to create before
+    /// anything that reads it: `None` unless the graph is mapped.
+    pub(crate) fn view(&self) -> Option<(String, Query)> {
+        let Source::Mapping(m) = &self.source else {
+            return None;
+        };
+        Some((self.dictionary_name.clone(), m.dictionary().expect("checked in mapped")))
+    }
+
+    /// The table of the IRIs the shapes name that are vertices, `id, value`, for the script to
+    /// create before any other: `None` unless the graph is mapped.
+    pub(crate) fn constants(&self) -> Option<(String, Query)> {
+        let Source::Mapping(_) = &self.source else {
+            return None;
+        };
+        let named = self.named.borrow();
+        let values = if named.is_empty() {
+            vec![string("")]
+        } else {
+            named.iter().map(|v| string(v)).collect()
+        };
+        Some((
+            self.constants_name.clone(),
+            SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
+                .from(cte_ref(&self.dictionary_name, "d"))
+                .filter(one_of(col("d", "value"), values))
+                .into_query(),
+        ))
+    }
+
+    /// The dictionary under `alias`: the host's relation, or the mapping's vertices.
+    pub(crate) fn dictionary_factor(&self, alias: &str) -> Option<TableFactor> {
+        match (&self.source, &self.dictionary) {
+            (Source::Mapping(_), _) => Some(cte_ref(&self.dictionary_name, alias)),
+            (Source::Table(_), Some(d)) => Some(table(d, alias)),
+            (Source::Table(_), None) => None,
+        }
     }
 
     /// The same relation, its nodes spelled by their ids in the dictionary `dictionary`.
@@ -93,11 +173,20 @@ impl Triples {
     /// dictionary.
     pub(crate) fn constant(&self, encoded: &EncodedTerm) -> TermExpr {
         let mut t = TermExpr::constant(encoded);
-        if let Some(dictionary) = &self.dictionary
+        let factor = match &self.source {
+            Source::Mapping(_) => {
+                if encoded[0] == IRI || encoded[0] == BLANK {
+                    self.named.borrow_mut().insert(encoded[1].clone());
+                }
+                Some(cte_ref(&self.constants_name, "d"))
+            },
+            Source::Table(_) => self.dictionary_factor("d"),
+        };
+        if let Some(dictionary) = factor
             && (encoded[0] == IRI || encoded[0] == BLANK)
         {
             let lookup = SelectBuilder::new(vec![SelectItem::UnnamedExpr(col("d", "id"))])
-                .from(table(dictionary, "d"))
+                .from(dictionary)
                 .filter(eq(col("d", "value"), string(&encoded[1])))
                 .into_query();
             // A node the dictionary lacks is no node of the data: spelled out, id 0, it equals
@@ -116,11 +205,14 @@ impl Triples {
     /// `t` with its node's text in `lex`, read from the dictionary: for what reads a node's
     /// lexical form (a pattern, a length, an order, the report), never for equality.
     pub(crate) fn spelled(&self, t: &TermExpr) -> TermExpr {
-        let Some(dictionary) = &self.dictionary else {
+        // A literal's id is the constant 0 and its text is already in `lex`: a lookup there would
+        // still cost the engine a scan of the dictionary, which in a mapped graph is every vertex
+        // table.
+        let Some(dictionary) = self.dictionary_factor("d").filter(|_| t.id != number(0)) else {
             return t.clone();
         };
         let lookup = SelectBuilder::new(vec![SelectItem::UnnamedExpr(col("d", "value"))])
-            .from(table(dictionary, "d"))
+            .from(dictionary)
             .filter(eq(col("d", "id"), t.id.clone()))
             .into_query();
         let mut out = t.clone();
@@ -148,10 +240,18 @@ impl Triples {
 
     /// The subject and object of every triple with `predicate`.
     pub(crate) fn predicate(&self, predicate: &IriS) -> Query {
+        let table_name = match &self.source {
+            Source::Mapping(m) => {
+                return m
+                    .triples(Some(predicate.as_str()), &self.dictionary_factor("d").expect("a mapping has one"))
+                    .expect("checked in mapped");
+            },
+            Source::Table(t) => t,
+        };
         let mut items = Self::subject("t").items("s");
         items.extend(TermExpr::columns("t", "o").items("o"));
         SelectBuilder::new(items)
-            .from(table(&self.table, "t"))
+            .from(table(table_name, "t"))
             .filter(eq(col("t", PREDICATE_COLUMN), string(predicate.as_str())))
             .into_query()
     }
@@ -161,7 +261,19 @@ impl Triples {
         let mut items = Self::subject("t").items("s");
         items.push(item(col("t", PREDICATE_COLUMN), PREDICATE_COLUMN));
         items.extend(TermExpr::columns("t", "o").items("o"));
-        SelectBuilder::new(items).from(table(&self.table, "t")).into_query()
+        SelectBuilder::new(items).from(self.relation("t")).into_query()
+    }
+
+    /// The triples under `alias`, in the relation's columns.
+    fn relation(&self, alias: &str) -> TableFactor {
+        match &self.source {
+            Source::Table(t) => table(t, alias),
+            Source::Mapping(m) => derived(
+                m.triples(None, &self.dictionary_factor("d").expect("a mapping has one"))
+                    .expect("checked in mapped"),
+                alias,
+            ),
+        }
     }
 
     /// The rows of the relation, in its seven columns, whose triple is one of
@@ -174,7 +286,7 @@ impl Triples {
             TermExpr::columns("t", "o").same(&TermExpr::columns("m", "v")),
         ]);
         SelectBuilder::new(items)
-            .from(table(&self.table, "t"))
+            .from(self.relation("t"))
             .filter(exists(
                 SelectBuilder::new(vec![SelectItem::UnnamedExpr(number(1))])
                     .from(among)

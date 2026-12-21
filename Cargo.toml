@@ -17,6 +17,7 @@ itertools = "0.14"
 oxrdf = { version = "0.3.0", features = ["oxsdatatypes", "rdf-12"] }
 petgraph = "0.8"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
 sqlparser = { version = "0.63", default-features = false, features = ["std"], optional = true }
 thiserror = "2.0"
 tracing = "0.1"

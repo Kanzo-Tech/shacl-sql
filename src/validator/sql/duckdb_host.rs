@@ -6,7 +6,7 @@
 
 use crate::validator::sql::term::encode;
 use crate::validator::sql::triples::COLUMNS;
-use crate::validator::sql::{RESULT_COLUMNS, Row, SqlCompileError, SqlEngine};
+use crate::validator::sql::{Mapping, NodeRef, Object, PropertyMap, RESULT_COLUMNS, Row, Spec, SqlCompileError, SqlEngine, Vertex};
 use duckdb::Connection;
 use rudof_iri::IriS;
 use rudof_rdf::rdf_core::NeighsRDF;
@@ -108,6 +108,100 @@ impl DuckDbEngine {
              DROP TABLE \"{plain}\";"
         ))?;
         Ok(())
+    }
+
+    /// Loads `store` as a property graph and returns its mapping: a vertex type for the IRIs
+    /// and one for the blank nodes, and for each predicate a table per kind of subject and
+    /// object (edges between vertices, literals with their datatype and language columns,
+    /// triple terms). The tables are named `{prefix}_…`.
+    pub fn load_mapped<S>(&self, prefix: &str, store: &S) -> Result<Mapping, DuckDbLoadError>
+    where
+        S: NeighsRDF<Term = oxrdf::Term>,
+    {
+        let plain = format!("{prefix}_text");
+        self.load_triples(&plain, store)?;
+        let c = &self.connection;
+        let vertices = [("iri", "I", false), ("blank", "B", true)];
+        let mut mapping = Mapping {
+            vertices: Vec::new(),
+            maps: Vec::new(),
+        };
+        let mut offset = 0i64;
+        for (name, kind, blank) in vertices {
+            let t = format!("{prefix}_{name}");
+            c.execute_batch(&format!(
+                "CREATE TABLE \"{t}\" AS SELECT CAST(row_number() OVER (ORDER BY v) - 1 AS BIGINT) AS idx, v AS subject FROM \
+                 (SELECT s_value AS v FROM \"{plain}\" WHERE s_type = '{kind}' UNION SELECT o_value FROM \"{plain}\" WHERE o_type = '{kind}')"
+            ))?;
+            let n: i64 = c.query_row(&format!("SELECT count(*) FROM \"{t}\""), [], |r| r.get(0))?;
+            mapping.vertices.push(Vertex {
+                table: format!("\"{t}\""),
+                index: "idx".to_owned(),
+                subject: "subject".to_owned(),
+                blank,
+                offset,
+            });
+            offset += n;
+        }
+        let predicates: Vec<String> = {
+            let mut st = c.prepare(&format!("SELECT DISTINCT p FROM \"{plain}\" ORDER BY p"))?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let vt = |k: &str| vertices.iter().position(|(_, kind, _)| *kind == k).expect("a node kind");
+        for (k, p) in predicates.iter().enumerate() {
+            let lit = p.replace('\'', "''");
+            for (sname, skind, _) in vertices {
+                let node = |index: &str, kind: &str| NodeRef {
+                    vertex: vt(kind),
+                    index: index.to_owned(),
+                };
+                let join_s = format!("JOIN \"{prefix}_{sname}\" a ON a.subject = t.s_value");
+                for (oname, okind, _) in vertices {
+                    let t = format!("{prefix}_e{k}_{sname}_{oname}");
+                    c.execute_batch(&format!(
+                        "CREATE TABLE \"{t}\" AS SELECT a.idx AS src, b.idx AS dst FROM \"{plain}\" t {join_s} \
+                         JOIN \"{prefix}_{oname}\" b ON b.subject = t.o_value \
+                         WHERE t.p = '{lit}' AND t.s_type = '{skind}' AND t.o_type = '{okind}'"
+                    ))?;
+                    mapping.maps.push(PropertyMap {
+                        table: format!("\"{t}\""),
+                        subject: node("src", skind),
+                        predicate: p.clone(),
+                        object: Object::Node(node("dst", okind)),
+                    });
+                }
+                let t = format!("{prefix}_l{k}_{sname}");
+                c.execute_batch(&format!(
+                    "CREATE TABLE \"{t}\" AS SELECT a.idx AS src, t.o_value AS value, t.o_datatype AS datatype, t.o_lang AS lang \
+                     FROM \"{plain}\" t {join_s} WHERE t.p = '{lit}' AND t.s_type = '{skind}' AND t.o_type = 'L'"
+                ))?;
+                mapping.maps.push(PropertyMap {
+                    table: format!("\"{t}\""),
+                    subject: node("src", skind),
+                    predicate: p.clone(),
+                    object: Object::Literal {
+                        value: "q.value".to_owned(),
+                        datatype: Spec::Column("datatype".to_owned()),
+                        lang: Some(Spec::Column("lang".to_owned())),
+                    },
+                });
+                let t = format!("{prefix}_t{k}_{sname}");
+                c.execute_batch(&format!(
+                    "CREATE TABLE \"{t}\" AS SELECT a.idx AS src, t.o_value AS value \
+                     FROM \"{plain}\" t {join_s} WHERE t.p = '{lit}' AND t.s_type = '{skind}' AND t.o_type = 'T'"
+                ))?;
+                mapping.maps.push(PropertyMap {
+                    table: format!("\"{t}\""),
+                    subject: node("src", skind),
+                    predicate: p.clone(),
+                    object: Object::Triple {
+                        value: "q.value".to_owned(),
+                    },
+                });
+            }
+        }
+        c.execute_batch(&format!("DROP TABLE \"{plain}\""))?;
+        Ok(mapping)
     }
 }
 

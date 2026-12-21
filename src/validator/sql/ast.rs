@@ -342,6 +342,19 @@ impl SelectBuilder {
         }
     }
 
+    /// The relation of `FROM` or of a join read under `as_alias`.
+    pub fn relation(&self, as_alias: &str) -> Option<&TableFactor> {
+        self.from
+            .iter()
+            .flat_map(|t| std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation)))
+            .find(|r| match r {
+                TableFactor::Table { alias: Some(a), .. } | TableFactor::Derived { alias: Some(a), .. } => {
+                    a.name.value == as_alias
+                },
+                _ => false,
+            })
+    }
+
     #[must_use]
     pub fn distinct(mut self) -> Self {
         self.distinct = true;
