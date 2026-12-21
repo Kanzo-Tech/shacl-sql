@@ -187,7 +187,14 @@ where
         // relation that would nest deeper than `NESTING` is a table instead.
         let mut depth = vec![0usize; self.plan.len()];
         for id in &reached {
-            let named = readers[id.index()] > 1 || matches!(self.plan.op(*id), Op::Closure { .. });
+            // A class extent is a table even when one consumer reads it: inline, it is the
+            // subclass closure and every `rdf:type` of the graph, and a consumer that reads it
+            // under `EXISTS` (`sh:class` inside `sh:or`) has DuckDB rebuild it per branch. On the
+            // human Swiss-Prot proteome (32.5 M triples) the inline form ran DuckDB-wasm out of its
+            // 4 GB; as tables the report query peaks near 250 MB. *What would reverse it:* a
+            // compilation that reads class membership from the storage (a GraphAr vertex type is
+            // a class) instead of from `rdf:type` triples, which makes the extent cheap inline.
+            let named = readers[id.index()] > 1 || matches!(self.plan.op(*id), Op::Closure { .. } | Op::Class(_));
             let nested = 1 + self
                 .plan
                 .op(*id)
