@@ -11,4 +11,4 @@ Shapes are read with [rudof](https://github.com/rudof-project/rudof)'s crates fr
     git submodule update --init      # the W3C SHACL test suites
     cargo test --features duckdb
 
-This is research code for evaluating the approach, not a release.
+This is research code for evaluating the approach, not a release. Apache-2.0, as graphar.
