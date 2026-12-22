@@ -176,6 +176,27 @@ pub async fn fragment<E: SqlEngine>(
         .await
 }
 
+/// [`fragment`] over a property graph read through its RDF mapping: the triples of the
+/// fragment are written to `into`, their nodes spelled (`s_value`, `o_value`) beside their
+/// vertex ids. Through the graph's own schema they are a subgraph of it.
+pub async fn fragment_mapped<E: SqlEngine>(
+    schema: &IRSchema,
+    mapping: Mapping,
+    into: &str,
+    conforming: Option<&str>,
+    engine: &E,
+) -> Result<Vec<Unchecked>, SqlError<E::Error>> {
+    compile_fragment(schema, &Triples::mapped(mapping, None)?, into, conforming, &DuckDb)?
+        .create(engine)
+        .await
+}
+
+/// The script [`fragment_mapped`] runs, rendered: the setup, the statements and the teardown.
+pub fn script_fragment_mapped(schema: &IRSchema, mapping: Mapping, into: &str) -> Result<Vec<String>, SqlCompileError> {
+    let plan = compile_fragment(schema, &Triples::mapped(mapping, None)?, into, None, &DuckDb)?;
+    Ok(plan.setup.into_iter().chain(plan.statements).chain(plan.teardown).collect())
+}
+
 fn compile_fragment<D: Dialect>(
     schema: &IRSchema,
     triples: &Triples,

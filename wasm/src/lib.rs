@@ -5,7 +5,7 @@ use js_sys::{Array, Function, Promise};
 use rudof_rdf::rdf_core::RDFFormat;
 use rudof_rdf::rdf_impl::ReaderMode;
 use shacl::ir::IRSchema;
-use shacl_sql::validator::sql::{Mapping, Row, SqlEngine, script_mapped, validate_mapped};
+use shacl_sql::validator::sql::{Mapping, Row, SqlEngine, script_fragment_mapped, script_mapped, validate_mapped};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -22,6 +22,14 @@ fn mapping(json: &str) -> Result<Mapping, JsError> {
 #[wasm_bindgen]
 pub fn compile(shapes: &str, mapping_json: &str) -> Result<Vec<String>, JsError> {
     script_mapped(&schema(shapes)?, mapping(mapping_json)?).map_err(|e| JsError::new(&format!("compile: {e}")))
+}
+
+/// The statements that write the Shape Fragment of the GraphAr graph `mapping` describes under
+/// `shapes` to the table `into`: its triples, each node spelled beside its vertex id.
+#[wasm_bindgen]
+pub fn compile_fragment(shapes: &str, mapping_json: &str, into: &str) -> Result<Vec<String>, JsError> {
+    script_fragment_mapped(&schema(shapes)?, mapping(mapping_json)?, into)
+        .map_err(|e| JsError::new(&format!("compile: {e}")))
 }
 
 /// DuckDB-wasm, reached through `query(sql, rows)`: a promise of nothing for a statement, or,

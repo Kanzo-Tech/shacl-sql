@@ -155,9 +155,10 @@ impl Triples {
         ))
     }
 
-    /// Whether the pairs of `predicate` are a set as read, with no `DISTINCT`.
-    pub(crate) fn predicate_is_set(&self, predicate: &IriS) -> bool {
-        self.mapping().is_some_and(|m| m.is_set(predicate.as_str()))
+    /// Whether the pairs of a predicate are a set as read, with no `DISTINCT`: over a mapping
+    /// they are ([`Mapping::triples_among`]).
+    pub(crate) fn predicate_is_set(&self) -> bool {
+        self.mapping().is_some()
     }
 
     /// The mapping the triples are read through, if they are.
@@ -261,22 +262,44 @@ impl Triples {
         t
     }
 
-    /// The subject and object of every triple with `predicate`.
     /// [`Self::predicate`], of the subjects of the vertex types `subjects` only where the
     /// triples are mapped and `subjects` is given.
     pub(crate) fn predicate_among(&self, predicate: &IriS, subjects: Option<&std::collections::BTreeSet<usize>>) -> Query {
+        self.predicate_among_as(predicate, subjects, false)
+    }
+
+    /// [`Self::predicate_among`] as a bag, a triple maybe more than once, where the triples
+    /// are mapped and `bag`.
+    pub(crate) fn predicate_among_as(
+        &self,
+        predicate: &IriS,
+        subjects: Option<&std::collections::BTreeSet<usize>>,
+        bag: bool,
+    ) -> Query {
         match &self.source {
             Source::Mapping(m) => m
                 .triples_among(
                     Some(predicate.as_str()),
                     subjects,
                     &self.dictionary_factor("d").expect("a mapping has one"),
+                    bag,
                 )
                 .expect("checked in mapped"),
             Source::Table(_) => self.predicate(predicate),
         }
     }
 
+    /// Whether the pairs of `predicate` among `subjects` are a set as each map reads them
+    /// ([`Mapping::is_set_among`]); over the triple table they are not.
+    pub(crate) fn predicate_is_set_among(
+        &self,
+        predicate: &IriS,
+        subjects: Option<&std::collections::BTreeSet<usize>>,
+    ) -> bool {
+        self.mapping().is_some_and(|m| m.is_set_among(predicate.as_str(), subjects))
+    }
+
+    /// The subject and object of every triple with `predicate`.
     pub(crate) fn predicate(&self, predicate: &IriS) -> Query {
         let table_name = match &self.source {
             Source::Mapping(m) => {
