@@ -17,8 +17,8 @@
 //! dictionary a view of it.
 
 use crate::validator::sql::ast::{
-    SelectBuilder, and, boolean, case, cast, col, compare, derived, eq, function, is_not_null, is_null, item, number,
-    query, scalar, string, table, union_all_of,
+    SelectBuilder, and, boolean, case, cast, col, compare, cte_ref, derived, eq, function, is_not_null, is_null, item,
+    number, query, scalar, string, table, union_all_of,
 };
 use crate::validator::sql::term::{BLANK, IRI, LITERAL, TRIPLE, TermExpr};
 use crate::validator::sql::triples::PREDICATE_COLUMN;
@@ -268,6 +268,65 @@ impl Mapping {
             .from(from)
             .filter(and(is_not_null(col("q", &m.subject.index)), present))
             .into_query())
+    }
+
+    /// The subjects, `n_*`, of the maps of `predicate` whose object is one of a set of nodes,
+    /// the instances of a class: `predicate` is `rdf:type` and the set the class and its
+    /// subclasses. `among` names a one-row relation of the set as two lists, `ids` (its vertices'
+    /// ids) and `spelled` (the IRIs that are no vertex's). A map whose object is a constant
+    /// (`rml:class`) is its whole table or none of it, decided once by that constant; a map
+    /// whose object varies is filtered row by row against the lists. No row of the data is
+    /// joined to the set: DuckDB, which cannot estimate a recursive closure, built its hash
+    /// table on the data's side of that join, every `rdf:type` of the graph in five text
+    /// columns. On Swiss-Prot that was `sh:targetClass up:Gene` spilling 3.4 GB under 4 GB;
+    /// on the human proteome one vertex type's 2.3 M `rdf:type` rows alone ran out of 256 MB.
+    ///
+    /// *What would reverse it:* an engine whose optimizer bounds a recursive CTE's size, so
+    /// that the closure is the build side of a join; or an `rml:class` that is not a constant.
+    pub(crate) fn instances(
+        &self,
+        predicate: &str,
+        dictionary: &TableFactor,
+        among: &str,
+    ) -> Result<Option<Query>, SqlCompileError> {
+        let list = |column: &str| {
+            scalar(
+                SelectBuilder::new(vec![SelectItem::UnnamedExpr(col("k", column))])
+                    .from(cte_ref(among, "k"))
+                    .into_query(),
+            )
+        };
+        let has = |column: &str, value: Expr| function("list_contains", vec![list(column), value]);
+        let mut bodies = Vec::new();
+        for m in self.maps.iter().filter(|m| m.predicate == predicate) {
+            let subject = self.node("q", &m.subject)?;
+            let body = match &m.object {
+                Object::Constant { iri, id } => {
+                    let member = match id {
+                        Some(id) => has("ids", number(*id)),
+                        None => has("spelled", string(iri)),
+                    };
+                    SelectBuilder::new(subject.items("n"))
+                        .from(source(&m.table)?)
+                        .filter(and(is_not_null(col("q", &m.subject.index)), member))
+                }
+                _ => {
+                    let o = TermExpr::columns("t", "o");
+                    let member = case(
+                        vec![(
+                            compare(o.id.clone(), BinaryOperator::NotEq, number(0)),
+                            has("ids", o.id.clone()),
+                        )],
+                        and(o.is_kind(IRI), has("spelled", o.lex.clone())),
+                    );
+                    SelectBuilder::new(TermExpr::columns("t", "s").items("n"))
+                        .from(derived(self.map(m, dictionary, false)?, "t"))
+                        .filter(member)
+                }
+            };
+            bodies.push(body.into_set_expr());
+        }
+        Ok(union_all_of(bodies, true).map(query))
     }
 
     /// The pairs of every map with `predicate`, or every map's triples when `None`.

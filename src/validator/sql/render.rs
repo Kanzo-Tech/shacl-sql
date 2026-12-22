@@ -430,6 +430,30 @@ where
             Op::Inverse(r) => SelectBuilder::new(pair(&v("a"), &x("a")))
                 .from(self.from(*r, "a")?)
                 .into_query(),
+            // A predicate restricted to some subjects is filtered before its duplicates are
+            // removed, not after: the set is the same, and the `DISTINCT` then holds the
+            // restricted pairs, not every pair of the predicate. Distinct first, the human
+            // proteome's `up:range` (0.8 M edges, ten columns) was one hash table that ran out
+            // of 256 MB, to keep 89 k pairs. And it is a join, not `EXISTS`: the `DISTINCT` makes
+            // the bag a join yields a set again, and DuckDB plans a correlated `EXISTS` as a
+            // delim join that buffers its whole outer side, the 0.8 M edges again; a join builds
+            // its hash table on the smaller side, the nodes.
+            //
+            // *What would reverse it:* an engine that pushes a semijoin below a `DISTINCT` itself.
+            Op::Restrict { pairs, nodes }
+                if !self.named[pairs.index()]
+                    && matches!(self.plan.op(*pairs), Op::Predicate(_)) =>
+            {
+                let Op::Predicate(iri) = self.plan.op(*pairs) else {
+                    unreachable!()
+                };
+                let (s, o) = (TermExpr::columns("a", "s"), TermExpr::columns("a", "o"));
+                SelectBuilder::new(pair(&s, &o))
+                    .distinct()
+                    .from(derived(self.triples.predicate(iri), "a"))
+                    .join(join(self.from(*nodes, "n")?, x("n").same(&s)))
+                    .into_query()
+            }
             Op::Restrict { pairs, nodes } => SelectBuilder::new(items(Sort::Pairs, "a"))
                 .from(self.from(*pairs, "a")?)
                 .filter(exists(

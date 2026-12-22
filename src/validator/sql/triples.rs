@@ -31,8 +31,8 @@
 
 use crate::validator::sql::SqlCompileError;
 use crate::validator::sql::ast::{
-    SelectBuilder, and_all, case, col, cte, cte_ref, derived, eq, exists, function, item, join, number, one_of,
-    parse_object_name, is_null, query, scalar, string, table, union, with,
+    SelectBuilder, and, and_all, case, col, cte, cte_ref, derived, eq, exists, function, item, join, number, one_of,
+    not_eq, parse_object_name, is_null, query, scalar, string, table, union, with,
 };
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, TermExpr, encode_object};
 use rudof_rdf::rdf_core::term::Object;
@@ -42,7 +42,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use rudof_iri::IriS;
 use rudof_rdf::rdf_core::vocabs::{RdfVocab, RdfsVocab};
-use sqlparser::ast::{ObjectName, Query, SelectItem, TableFactor};
+use sqlparser::ast::{Expr, ObjectName, Query, SelectItem, TableFactor};
 
 /// The predicate column.
 pub(crate) const PREDICATE_COLUMN: &str = "p";
@@ -325,6 +325,53 @@ impl Triples {
                 TermExpr::columns("e", "o").same(&TermExpr::columns("sub", "c")),
             ));
         let sub = query(union(seed.into_set_expr(), step.into_set_expr(), false));
+        if let Source::Mapping(m) = &self.source {
+            let dictionary = self.dictionary_factor("d").expect("a mapping has one");
+            // The closure as two lists, made once: its vertices' ids and its spelled IRIs.
+            let classes = |column: &str, filter: Expr| {
+                scalar(
+                    SelectBuilder::new(vec![SelectItem::UnnamedExpr(function(
+                        "list",
+                        vec![col("c", column)],
+                    ))])
+                    .from(cte_ref("sub", "c"))
+                    .filter(filter)
+                    .into_query(),
+                )
+            };
+            let lists = SelectBuilder::new(vec![
+                item(classes("c_id", not_eq(col("c", "c_id"), number(0))), "ids"),
+                item(
+                    classes(
+                        "c_value",
+                        and(
+                            eq(col("c", "c_id"), number(0)),
+                            eq(col("c", "c_type"), string(IRI)),
+                        ),
+                    ),
+                    "spelled",
+                ),
+            ])
+            .into_query();
+            let typed = m
+                .instances(RdfVocab::rdf_type().as_str(), &dictionary, "classes")
+                .expect("checked in mapped");
+            let instances = match typed {
+                Some(typed) => SelectBuilder::new(TermExpr::columns("i", "n").items("n"))
+                    .distinct()
+                    .from(derived(typed, "i"))
+                    .into_query(),
+                // No map makes `rdf:type`: the predicate's empty relation.
+                None => SelectBuilder::new(TermExpr::columns("i", "s").items("n"))
+                    .from(derived(self.predicate(&RdfVocab::rdf_type()), "i"))
+                    .into_query(),
+            };
+            return with(
+                vec![cte("sub", sub), cte("classes", lists)],
+                true,
+                instances,
+            );
+        }
         let instances = SelectBuilder::new(TermExpr::columns("t", "s").items("n"))
             .distinct()
             .from(derived(self.predicate(&RdfVocab::rdf_type()), "t"))
