@@ -227,38 +227,107 @@ fn script<D: Dialect>(
         )
     });
     let drop_views = view.iter().map(|(name, _)| format!("DROP VIEW IF EXISTS \"{name}\""));
+    let drop = |name: &str| {
+        dialect.render(&Statement::Drop {
+            object_type: ObjectType::Table,
+            if_exists: true,
+            names: vec![table(name)],
+            cascade: false,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: None,
+        })
+    };
+    // The report's tables (a check's rows, the text of its nodes) and every table only they
+    // read are made as soon as the tables they read are, not after every table: what they read
+    // can then be dropped early (below). A table is the report's when each table that reads
+    // it is; read by none, the statements read it.
+    //
+    // *What would reverse it:* a report table that is large, held from early on where it was
+    // held only at the end.
+    let rendered: Vec<String> = tables
+        .iter()
+        .map(|(_, body)| dialect.render(&Statement::Query(Box::new(body.clone()))))
+        .collect();
+    let mut report = vec![false; tables.len()];
+    for at in (0..tables.len()).rev() {
+        report[at] = (at + 1..tables.len())
+            .filter(|&j| mentions(&rendered[j], &tables[at].0))
+            .all(|j| report[j]);
+    }
+    let mut order: Vec<usize> = Vec::new();
+    for at in 0..tables.len() {
+        let after = match report[at] {
+            true => order
+                .iter()
+                .rposition(|&j| mentions(&rendered[at], &tables[j].0))
+                .map_or(0, |p| p + 1),
+            false => order.len(),
+        };
+        order.insert(after, at);
+    }
+    let tables: Vec<&(String, Query)> = order.iter().map(|&at| &tables[at]).collect();
+    let creates: Vec<String> = tables
+        .iter()
+        .map(|(name, body)| {
+            let create = CreateTableBuilder::new(table(name))
+                .temporary(true)
+                .query(Some(Box::new(body.clone())))
+                .build();
+            dialect.render(&Statement::CreateTable(create))
+        })
+        .collect();
+    let statements: Vec<String> = statements.iter().map(|s| dialect.render(s)).collect();
+    // A table is dropped right after the last statement that reads it, not at the end: the
+    // tables held together are then those still to be read, not every one made. Holding them
+    // all made the human proteome's peak 47 tables, ~144 of DuckDB's ~150 MB, and DuckDB-Wasm,
+    // which cannot spill, ran out under 384 MB; dropped as here, with the report's tables
+    // made early (above), DuckDB holds 51 MB between statements. The teardown still drops every table, for a
+    // script that stops part way.
+    //
+    // *What would reverse it:* an engine that frees a temporary table only at the session's
+    // end, where a drop gains nothing and costs a statement each.
+    let mut after: Vec<Vec<String>> = vec![Vec::new(); creates.len()];
+    for (at, (name, _)) in tables.iter().enumerate() {
+        if statements.iter().any(|s| mentions(s, name)) {
+            continue;
+        }
+        let last = (at + 1..creates.len())
+            .rev()
+            .find(|&j| mentions(&creates[j], name))
+            .unwrap_or(at);
+        after[last].push(drop(name));
+    }
     SqlPlan {
         setup: views
-            .chain(tables.iter().map(|(name, body)| {
-                let create = CreateTableBuilder::new(table(name))
-                    .temporary(true)
-                    .query(Some(Box::new(body.clone())))
-                    .build();
-                dialect.render(&Statement::CreateTable(create))
-            }))
+            .chain(
+                creates
+                    .into_iter()
+                    .zip(after)
+                    .flat_map(|(create, drops)| std::iter::once(create).chain(drops)),
+            )
             .collect(),
-        statements: statements.iter().map(|s| dialect.render(s)).collect(),
+        statements,
         teardown: tables
             .iter()
             .rev()
-            .map(|(name, _)| {
-                dialect.render(&Statement::Drop {
-                    object_type: ObjectType::Table,
-                    if_exists: true,
-                    names: vec![table(name)],
-                    cascade: false,
-                    restrict: false,
-                    purge: false,
-                    temporary: false,
-                    table: None,
-                })
-            })
+            .map(|(name, _)| drop(name))
             .chain(drop_views)
             .collect(),
         checks: std::mem::take(&mut plan.checks),
         unchecked: std::mem::take(&mut plan.unchecked),
         schema: schema.clone(),
     }
+}
+
+/// Whether the SQL `sql` names the relation `name`: as a whole identifier, not a prefix of a
+/// longer one.
+fn mentions(sql: &str, name: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    sql.match_indices(name).any(|(at, _)| {
+        !word(sql[..at].chars().next_back()) && !word(sql[at + name.len()..].chars().next())
+    })
 }
 
 #[cfg(test)]
