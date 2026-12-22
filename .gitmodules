@@ -1,0 +1,3 @@
+[submodule "tests/data-shapes"]
+	path = tests/data-shapes
+	url = https://github.com/w3c/data-shapes.git
