@@ -167,6 +167,25 @@ impl Mapping {
         self.dictionary_of(None)
     }
 
+    /// Whether the maps of `predicate` make no triple twice, so that its pairs need no
+    /// `DISTINCT`: each is a column of a vertex type's own table, read row by row (one row per
+    /// vertex, its subject the row's), and no vertex type has two of them. Their subjects then
+    /// differ from map to map, and within a map from row to row. An edge table (a multigraph
+    /// may repeat an edge), a logical source that is a query (an unnested list may repeat a
+    /// value), or two columns of one type (two may hold one value) are not.
+    ///
+    /// A `DISTINCT` over every pair of a predicate is one hash table of all of them before any
+    /// join can narrow it: Swiss-Prot's `up:modified` for `sh:lessThanOrEquals`.
+    ///
+    /// *What would reverse it:* a vertex table with two rows of one index.
+    pub(crate) fn is_set(&self, predicate: &str) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        self.maps.iter().filter(|m| m.predicate == predicate).all(|m| {
+            self.vertices.get(m.subject.vertex).is_some_and(|v| v.table == m.table && v.index == m.subject.index)
+                && seen.insert(m.subject.vertex)
+        })
+    }
+
     /// The vertex type of the id `id`: the one whose ids, after its offset, it falls among.
     pub(crate) fn vertex_of(&self, id: i64) -> Option<usize> {
         self.vertices

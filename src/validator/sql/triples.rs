@@ -155,6 +155,11 @@ impl Triples {
         ))
     }
 
+    /// Whether the pairs of `predicate` are a set as read, with no `DISTINCT`.
+    pub(crate) fn predicate_is_set(&self, predicate: &IriS) -> bool {
+        self.mapping().is_some_and(|m| m.is_set(predicate.as_str()))
+    }
+
     /// The mapping the triples are read through, if they are.
     pub(crate) fn mapping(&self) -> Option<&Mapping> {
         match &self.source {

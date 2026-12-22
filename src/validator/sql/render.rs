@@ -387,10 +387,12 @@ where
                     None => empty(Sort::Nodes),
                 }
             },
-            Op::Predicate(iri) => SelectBuilder::new(pair(&TermExpr::columns("m", "s"), &TermExpr::columns("m", "o")))
-                .distinct()
-                .from(derived(self.triples.predicate(iri), "m"))
-                .into_query(),
+            Op::Predicate(iri) => {
+                let select = SelectBuilder::new(pair(&TermExpr::columns("m", "s"), &TermExpr::columns("m", "o")));
+                // Already a set where the mapping shows it ([`Mapping::is_set`]).
+                let select = if self.triples.predicate_is_set(iri) { select } else { select.distinct() };
+                select.from(derived(self.triples.predicate(iri), "m")).into_query()
+            },
             Op::Scope => SelectBuilder::new(TermExpr::columns("m", "n").items("f"))
                 .distinct()
                 .from(derived(
@@ -465,8 +467,9 @@ where
                     unreachable!()
                 };
                 let (s, o) = (TermExpr::columns("a", "s"), TermExpr::columns("a", "o"));
-                SelectBuilder::new(pair(&s, &o))
-                    .distinct()
+                let select = SelectBuilder::new(pair(&s, &o));
+                let select = if self.triples.predicate_is_set(iri) { select } else { select.distinct() };
+                select
                     .from(derived(self.triples.predicate(iri), "a"))
                     .join(join(self.from(*nodes, "n")?, x("n").same(&s)))
                     .into_query()
