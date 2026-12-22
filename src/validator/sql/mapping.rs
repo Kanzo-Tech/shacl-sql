@@ -167,14 +167,32 @@ impl Mapping {
         self.dictionary_of(None)
     }
 
+    /// The vertex type of the id `id`: the one whose ids, after its offset, it falls among.
+    pub(crate) fn vertex_of(&self, id: i64) -> Option<usize> {
+        self.vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.offset < id)
+            .max_by_key(|(_, v)| v.offset)
+            .map(|(at, _)| at)
+    }
+
+    /// The part of the dictionary of the vertex types `types` (see [`crate::validator::sql::reach`]).
+    pub(crate) fn dictionary_among(&self, types: &std::collections::BTreeSet<usize>) -> Result<Query, SqlCompileError> {
+        self.dictionary_where(|at, _| types.contains(&at))
+    }
+
     /// The part of the dictionary that may hold `values`: the types whose subject bounds admit
     /// one of them; every type when `values` is `None`.
     pub(crate) fn dictionary_of(&self, values: Option<&[&str]>) -> Result<Query, SqlCompileError> {
+        self.dictionary_where(|_, v| values.is_none_or(|values| values.iter().any(|x| v.may_hold(x))))
+    }
+
+    /// The dictionary of the vertex types `keep` admits.
+    fn dictionary_where(&self, keep: impl Fn(usize, &Vertex) -> bool) -> Result<Query, SqlCompileError> {
         let mut bodies = Vec::new();
         for (at, v) in self.vertices.iter().enumerate() {
-            if let Some(values) = values
-                && !values.iter().any(|x| v.may_hold(x))
-            {
+            if !keep(at, v) {
                 continue;
             }
             let node = self.node(

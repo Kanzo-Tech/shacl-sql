@@ -155,6 +155,23 @@ impl Triples {
         ))
     }
 
+    /// The mapping the triples are read through, if they are.
+    pub(crate) fn mapping(&self) -> Option<&Mapping> {
+        match &self.source {
+            Source::Mapping(m) => Some(m),
+            Source::Table(_) => None,
+        }
+    }
+
+    /// The dictionary of the vertex types `types` only, under `alias`; the whole dictionary
+    /// where the triples are not mapped.
+    pub(crate) fn dictionary_among(&self, types: &std::collections::BTreeSet<usize>, alias: &str) -> Option<TableFactor> {
+        match &self.source {
+            Source::Mapping(m) => Some(derived(m.dictionary_among(types).expect("checked in mapped"), alias)),
+            Source::Table(_) => self.dictionary_factor(alias),
+        }
+    }
+
     /// The dictionary under `alias`: the host's relation, or the mapping's vertices.
     pub(crate) fn dictionary_factor(&self, alias: &str) -> Option<TableFactor> {
         match (&self.source, &self.dictionary) {

@@ -38,6 +38,7 @@ mod mapping;
 #[cfg(all(feature = "duckdb", not(target_family = "wasm")))]
 mod duckdb_host;
 mod plan;
+mod reach;
 mod render;
 mod term;
 mod triples;

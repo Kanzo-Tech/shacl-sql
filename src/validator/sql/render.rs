@@ -28,6 +28,7 @@ use crate::validator::sql::ast::{
     string, union, union_all_of, with,
 };
 use crate::validator::sql::dialect::Dialect;
+use crate::validator::sql::reach::Reaches;
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, LITERAL, TRIPLE, TermExpr, compare_terms, well_formed_for};
 use crate::validator::sql::triples::{PREDICATE_COLUMN, Triples};
 use rudof_rdf::rdf_core::vocabs::RdfVocab;
@@ -148,6 +149,9 @@ pub(crate) struct Renderer<'a, D: ?Sized> {
     /// one `sh:minInclusive` of the UniProt shapes, every vertex table each time).
     /// `None` outside a filter, where a node is spelled by a lookup.
     spelled: RefCell<Option<BTreeSet<(String, String)>>>,
+    /// Over a mapping, the vertex types each relation's nodes can come from: a node's text is
+    /// read from those types' subjects only.
+    reaches: Option<Reaches<'a>>,
 }
 
 /// The alias of the dictionary's join that spells the node in `alias`'s `prefix` columns.
@@ -172,6 +176,7 @@ where
             inline: (0..plan.len()).map(|_| Cell::new(None)).collect(),
             run: RUNS.fetch_add(1, Ordering::Relaxed),
             spelled: RefCell::default(),
+            reaches: triples.mapping().map(|m| Reaches::new(plan, m)),
         }
     }
 
@@ -293,10 +298,22 @@ where
                 false,
             ));
             let text = format!("shacl_{}_text", self.run);
+            // Of the vertex types the checks' nodes can come from ([`Reaches`]).
+            let reach = self.reaches.as_ref().and_then(|reaches| {
+                checks.iter().try_fold(BTreeSet::new(), |mut types, check| {
+                    types.extend(reaches.of(check.rows, true)?);
+                    types.extend(reaches.of(check.rows, false)?);
+                    Some(types)
+                })
+            });
+            let dictionary = match &reach {
+                Some(types) => self.triples.dictionary_among(types, "d"),
+                None => self.triples.dictionary_factor("d"),
+            };
             tables.push((
                 text.clone(),
                 SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
-                    .from(self.triples.dictionary_factor("d").expect("checked"))
+                    .from(dictionary.expect("checked"))
                     .filter(Expr::InSubquery {
                         expr: Box::new(col("d", "id")),
                         subquery: Box::new(held),
@@ -486,6 +503,7 @@ where
                     SelectBuilder::new(items(sort, "a")).from(self.from(*r, "a")?),
                     pred,
                     &Scope::new("a"),
+                    &[("a", *r)],
                 )?
                 .into_query(),
             Op::PairRows { pairs, with_value } => {
@@ -534,6 +552,7 @@ where
                         SelectBuilder::new(projection).from(self.from(*pairs, "a")?),
                         counted,
                         &Scope::new("a"),
+                        &[("a", *pairs)],
                     )?
                     .group_by(f.parts().to_vec())
                     .into_query();
@@ -616,6 +635,7 @@ where
                         .join(join(self.from(*right, "o")?, x("o").same(&x("a")))),
                     pred,
                     &scope,
+                    &[("a", *left), ("o", *right)],
                 )?
                 .into_query()
             },
@@ -650,7 +670,13 @@ where
 
     /// `select` filtered by `pred`, read in `scope`, with the joins of the dictionary that spell
     /// the nodes it reads the text of.
-    fn filter(&self, mut select: SelectBuilder, pred: &Pred, scope: &Scope) -> Result<SelectBuilder, SqlCompileError> {
+    fn filter(
+        &self,
+        mut select: SelectBuilder,
+        pred: &Pred,
+        scope: &Scope,
+        relations: &[(&str, RelId)],
+    ) -> Result<SelectBuilder, SqlCompileError> {
         let outer = self.spelled.replace(Some(BTreeSet::new()));
         let condition = self.pred(pred, scope);
         let spelled = self.spelled.replace(outer).unwrap_or_default();
@@ -659,8 +685,22 @@ where
             let id = format!("{prefix}_id");
             // The text of the nodes the relation holds, and of no other: a semi-join its ids
             // drive, where a join of the whole dictionary held all of it in memory.
+            // And only of the vertex types its nodes can come from ([`Reaches`]).
+            let reach = relations
+                .iter()
+                .find(|(a, _)| *a == alias)
+                .zip(self.reaches.as_ref())
+                .and_then(|((_, rel), reaches)| match prefix.as_str() {
+                    "f" => reaches.of(*rel, true),
+                    "v" => reaches.of(*rel, false),
+                    _ => None,
+                });
+            let dictionary = match &reach {
+                Some(types) => self.triples.dictionary_among(types, "d"),
+                None => self.triples.dictionary_factor("d"),
+            };
             let mut text = SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
-                .from(self.triples.dictionary_factor("d").expect("spelled only with a dictionary"));
+                .from(dictionary.expect("spelled only with a dictionary"));
             if let Some(relation) = select.relation(&alias) {
                 text = text.filter(Expr::InSubquery {
                     expr: Box::new(col("d", "id")),
