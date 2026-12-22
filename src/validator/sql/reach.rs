@@ -38,6 +38,8 @@ pub(crate) struct Reaches<'a> {
     plan: &'a Plan,
     mapping: &'a Mapping,
     known: RefCell<Vec<Option<(Reach, Reach)>>>,
+    /// Per relation, the vertex types its readers can join its subjects to; see [`Self::demand`].
+    demand: RefCell<Option<Vec<Reach>>>,
 }
 
 impl<'a> Reaches<'a> {
@@ -46,6 +48,7 @@ impl<'a> Reaches<'a> {
             plan,
             mapping,
             known: RefCell::new(vec![None; plan.len()]),
+            demand: RefCell::new(None),
         }
     }
 
@@ -53,6 +56,43 @@ impl<'a> Reaches<'a> {
     pub(crate) fn of(&self, id: RelId, f: bool) -> Reach {
         let (focus, value) = self.both(id);
         if f { focus } else { value }
+    }
+
+    /// The vertex types the subjects of `id`'s pairs can matter for: every reader keeps only
+    /// the pairs whose subject joins a node of its other input (a [`Op::Restrict`] by its
+    /// nodes, a [`Op::Compose`] by its first relation's values), so the maps of a predicate
+    /// whose subjects are none of those types make nothing that is kept. `None` when a reader
+    /// keeps every pair, or the relation is a result.
+    ///
+    /// Swiss-Prot's `up:sequence` is the edges of 92 tables, of which a property shape on
+    /// `up:Protein` reads two.
+    pub(crate) fn demand(&self, id: RelId) -> Reach {
+        if self.demand.borrow().is_none() {
+            let mut demand: Vec<Reach> = vec![none(); self.plan.len()];
+            let roots = self
+                .plan
+                .checks
+                .iter()
+                .map(|c| c.rows)
+                .chain(self.plan.fragment)
+                .chain(self.plan.conforming);
+            for root in roots {
+                demand[root.index()] = None;
+            }
+            for reader in self.plan.ids() {
+                let op = self.plan.op(reader);
+                for input in op.inputs() {
+                    let wanted = match op {
+                        Op::Restrict { pairs, nodes } if *pairs == input && *nodes != input => self.of(*nodes, true),
+                        Op::Compose(a, b) if *b == input && *a != input => self.of(*a, false),
+                        _ => None,
+                    };
+                    demand[input.index()] = join(&demand[input.index()], &wanted);
+                }
+            }
+            *self.demand.borrow_mut() = Some(demand);
+        }
+        self.demand.borrow().as_ref().expect("computed")[id.index()].clone()
     }
 
     fn both(&self, id: RelId) -> (Reach, Reach) {
@@ -87,7 +127,18 @@ impl<'a> Reaches<'a> {
         match self.plan.op(id) {
             Op::Empty(_) => (none(), none()),
             Op::Predicate(iri) => self.predicate(iri.as_str()),
-            Op::Class(_) => both(self.predicate(RdfVocab::rdf_type().as_str()).0),
+            Op::Class(class) => both(Some(
+                self.mapping
+                    .maps
+                    .iter()
+                    .filter(|m| m.predicate == RdfVocab::rdf_type().as_str())
+                    .filter(|m| match &m.object {
+                        Object::Constant { iri, id } => self.mapping.may_be_subclass(iri, *id, class.as_str()),
+                        _ => true,
+                    })
+                    .map(|m| m.subject.vertex)
+                    .collect(),
+            )),
             Op::Union(rels) => rels.iter().fold((none(), none()), |(f, v), r| {
                 let (rf, rv) = self.both(*r);
                 (join(&f, &rf), join(&v, &rv))

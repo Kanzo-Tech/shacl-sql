@@ -262,6 +262,21 @@ impl Triples {
     }
 
     /// The subject and object of every triple with `predicate`.
+    /// [`Self::predicate`], of the subjects of the vertex types `subjects` only where the
+    /// triples are mapped and `subjects` is given.
+    pub(crate) fn predicate_among(&self, predicate: &IriS, subjects: Option<&std::collections::BTreeSet<usize>>) -> Query {
+        match &self.source {
+            Source::Mapping(m) => m
+                .triples_among(
+                    Some(predicate.as_str()),
+                    subjects,
+                    &self.dictionary_factor("d").expect("a mapping has one"),
+                )
+                .expect("checked in mapped"),
+            Source::Table(_) => self.predicate(predicate),
+        }
+    }
+
     pub(crate) fn predicate(&self, predicate: &IriS) -> Query {
         let table_name = match &self.source {
             Source::Mapping(m) => {
@@ -376,7 +391,7 @@ impl Triples {
             ])
             .into_query();
             let typed = m
-                .instances(RdfVocab::rdf_type().as_str(), &dictionary, "classes")
+                .instances(RdfVocab::rdf_type().as_str(), class.as_str(), &dictionary, "classes")
                 .expect("checked in mapped");
             let instances = match typed {
                 Some(typed) => SelectBuilder::new(TermExpr::columns("i", "n").items("n"))

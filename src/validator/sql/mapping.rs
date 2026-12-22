@@ -167,6 +167,22 @@ impl Mapping {
         self.dictionary_of(None)
     }
 
+    /// Whether the class `iri` (a mapping's constant, with its vertex id `id` where it is a
+    /// vertex) can be `class` or one of its subclasses. The closure is the data's, so this is
+    /// decided at compile time only by what cannot be in it: a class other than `class` is in
+    /// it only as the subject of an `rdfs:subClassOf` triple, and a mapped subject is a vertex
+    /// of a type some map of `rdfs:subClassOf` reads its subjects from. A constant class that is
+    /// no such vertex is out, with its whole table, before the data is read.
+    pub(crate) fn may_be_subclass(&self, iri: &str, id: Option<i64>, class: &str) -> bool {
+        let sub_class_of = rudof_rdf::rdf_core::vocabs::RdfsVocab::rdfs_subclass_of_str();
+        iri == class
+            || id.and_then(|id| self.vertex_of(id)).is_some_and(|t| {
+                self.maps
+                    .iter()
+                    .any(|m| m.predicate == sub_class_of.as_str() && m.subject.vertex == t)
+            })
+    }
+
     /// Whether the maps of `predicate` make no triple twice, so that its pairs need no
     /// `DISTINCT`: each is a column of a vertex type's own table, read row by row (one row per
     /// vertex, its subject the row's), and no vertex type has two of them. Their subjects then
@@ -323,6 +339,7 @@ impl Mapping {
     pub(crate) fn instances(
         &self,
         predicate: &str,
+        class: &str,
         dictionary: &TableFactor,
         among: &str,
     ) -> Result<Option<Query>, SqlCompileError> {
@@ -338,6 +355,7 @@ impl Mapping {
         for m in self.maps.iter().filter(|m| m.predicate == predicate) {
             let subject = self.node("q", &m.subject)?;
             let body = match &m.object {
+                Object::Constant { iri, id } if !self.may_be_subclass(iri, *id, class) => continue,
                 Object::Constant { iri, id } => {
                     let member = match id {
                         Some(id) => has("ids", number(*id)),
@@ -368,9 +386,20 @@ impl Mapping {
 
     /// The pairs of every map with `predicate`, or every map's triples when `None`.
     pub(crate) fn triples(&self, predicate: Option<&str>, dictionary: &TableFactor) -> Result<Query, SqlCompileError> {
+        self.triples_among(predicate, None, dictionary)
+    }
+
+    /// [`Self::triples`] of the maps whose subjects are of the vertex types `subjects`, or of
+    /// every map when `None`.
+    pub(crate) fn triples_among(
+        &self,
+        predicate: Option<&str>,
+        subjects: Option<&std::collections::BTreeSet<usize>>,
+        dictionary: &TableFactor,
+    ) -> Result<Query, SqlCompileError> {
         let mut bodies = Vec::new();
         for m in &self.maps {
-            if predicate.is_none_or(|p| p == m.predicate) {
+            if predicate.is_none_or(|p| p == m.predicate) && subjects.is_none_or(|s| s.contains(&m.subject.vertex)) {
                 bodies.push(self.map(m, dictionary, predicate.is_none())?.body.as_ref().clone());
             }
         }

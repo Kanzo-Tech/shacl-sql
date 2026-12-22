@@ -391,7 +391,10 @@ where
                 let select = SelectBuilder::new(pair(&TermExpr::columns("m", "s"), &TermExpr::columns("m", "o")));
                 // Already a set where the mapping shows it ([`Mapping::is_set`]).
                 let select = if self.triples.predicate_is_set(iri) { select } else { select.distinct() };
-                select.from(derived(self.triples.predicate(iri), "m")).into_query()
+                let demand = self.reaches.as_ref().and_then(|r| r.demand(id));
+                select
+                    .from(derived(self.triples.predicate_among(iri, demand.as_ref()), "m"))
+                    .into_query()
             },
             Op::Scope => SelectBuilder::new(TermExpr::columns("m", "n").items("f"))
                 .distinct()
@@ -469,8 +472,10 @@ where
                 let (s, o) = (TermExpr::columns("a", "s"), TermExpr::columns("a", "o"));
                 let select = SelectBuilder::new(pair(&s, &o));
                 let select = if self.triples.predicate_is_set(iri) { select } else { select.distinct() };
+                // Of the maps whose subjects can be among the nodes ([`Reaches::demand`]).
+                let subjects = self.reaches.as_ref().and_then(|r| r.of(*nodes, true));
                 select
-                    .from(derived(self.triples.predicate(iri), "a"))
+                    .from(derived(self.triples.predicate_among(iri, subjects.as_ref()), "a"))
                     .join(join(self.from(*nodes, "n")?, x("n").same(&s)))
                     .into_query()
             }
