@@ -803,6 +803,29 @@ where
                 &self.spell(&self.expr(b, scope)?),
             )?),
             Pred::Same(a, b) => self.expr(a, scope)?.same(&self.expr(b, scope)?),
+            // Over a mapping, an instance of a class is a vertex: a subject of `rdf:type`, and a
+            // map's subject is a vertex (an RDF subject is never a literal). Membership is then
+            // its id among the extent's, an uncorrelated `IN` whose hash table is the extent's
+            // ids, where the correlated `EXISTS` on five columns is a delim join that buffers
+            // every value tested (Swiss-Prot's `sh:or` of `sh:class` over `up:sequence`).
+            //
+            // *What would reverse it:* a mapping whose subjects are not all vertices.
+            Pred::Member(e, r) if self.reaches.is_some() && matches!(self.plan.op(*r), Op::Class(_)) => {
+                let id = self.expr(e, scope)?.id;
+                // An unknown id (no value) is no member, as `EXISTS` read it.
+                known_true(and(
+                    not_eq(id.clone(), number(0)),
+                    Expr::InSubquery {
+                        expr: Box::new(id),
+                        subquery: Box::new(
+                            SelectBuilder::new(vec![SelectItem::UnnamedExpr(col("m", "f_id"))])
+                                .from(self.from(*r, "m")?)
+                                .into_query(),
+                        ),
+                        negated: false,
+                    },
+                ))
+            },
             Pred::Member(e, r) => exists(
                 SelectBuilder::new(one())
                     .from(self.from(*r, "m")?)
