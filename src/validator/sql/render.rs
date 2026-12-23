@@ -152,6 +152,9 @@ pub(crate) struct Renderer<'a, D: ?Sized> {
     /// Over a mapping, the vertex types each relation's nodes can come from: a node's text is
     /// read from those types' subjects only.
     reaches: Option<Reaches<'a>>,
+    /// The relations of the filter being rendered, by alias: what a class membership in its
+    /// predicate is tested among ([`Self::member_among`]). Empty outside a filter.
+    sources: RefCell<Vec<(String, TableFactor, RelId)>>,
 }
 
 /// The alias of the dictionary's join that spells the node in `alias`'s `prefix` columns.
@@ -177,6 +180,7 @@ where
             run: RUNS.fetch_add(1, Ordering::Relaxed),
             spelled: RefCell::default(),
             reaches: triples.mapping().map(|m| Reaches::new(plan, m)),
+            sources: RefCell::default(),
         }
     }
 
@@ -240,10 +244,41 @@ where
             self.named[id.index()] = named || nested > NESTING;
             depth[id.index()] = if self.named[id.index()] { 0 } else { nested };
         }
+        // Over a mapping, a class extent that only membership tests of a row's own nodes read is
+        // no table: each test reads the instances among its own nodes ([`Self::member_among`]).
+        let mut whole = vec![false; self.plan.len()];
+        if self.reaches.is_some() {
+            for root in roots {
+                whole[root.index()] = true;
+            }
+            for id in &reached {
+                let op = self.plan.op(*id);
+                let mut read = Vec::new();
+                if let Some(pred) = op_pred(op) {
+                    pred.relations(&mut read);
+                }
+                let mut tested = Vec::new();
+                if let Some(pred) = op_pred(op) {
+                    tested_by_column(pred, &mut tested);
+                }
+                for input in op.inputs() {
+                    // An input the operator reads other than by a column's membership.
+                    let by_pred = read.iter().filter(|r| **r == input).count();
+                    let by_column = tested.iter().filter(|r| **r == input).count();
+                    let direct = op.inputs().iter().filter(|r| **r == input).count() - by_pred;
+                    if direct > 0 || by_pred > by_column {
+                        whole[input.index()] = true;
+                    }
+                }
+            }
+        }
         // Inputs before their readers (the plan's ids are a topological
         // order), each body built once and without recursion.
         let mut tables = Vec::new();
         for id in &reached {
+            if self.reaches.is_some() && matches!(self.plan.op(*id), Op::Class(_)) && !whole[id.index()] {
+                continue;
+            }
             let body = self.relation(*id)?;
             if self.named[id.index()] {
                 // A closure reads itself: the recursive CTE of its own table.
@@ -326,9 +361,35 @@ where
                 Some(types) => self.triples.dictionary_among(types, "d"),
                 None => self.triples.dictionary_factor("d"),
             };
-            tables.push((
-                text.clone(),
-                SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
+            let body = match self.triples.mapping() {
+                // The ids a table of their own, which every vertex type's read tests its rows by.
+                Some(m) => {
+                    let ids = format!("shacl_{}_held", self.run);
+                    tables.push((ids.clone(), held));
+                    let parts = m.dictionary_at(&crate::validator::sql::mapping::Among {
+                        ids: SelectBuilder::new(vec![item(col("h", "id"), "id")])
+                            .from(cte_ref(&ids, "h"))
+                            .into_query(),
+                        types: reach.clone(),
+                    })?;
+                    let mut read = Vec::new();
+                    for (k, part) in parts.into_iter().enumerate() {
+                        let name = format!("shacl_{}_text{k}", self.run);
+                        tables.push((name.clone(), part));
+                        read.push(
+                            SelectBuilder::new(vec![SelectItem::Wildcard(Default::default())])
+                                .from(cte_ref(&name, "t"))
+                                .into_set_expr(),
+                        );
+                    }
+                    match union_all_of(read, true) {
+                        Some(body) => query(body),
+                        None => SelectBuilder::new(vec![item(number(0), "id"), item(string(""), "value")])
+                            .filter(boolean(false))
+                            .into_query(),
+                    }
+                },
+                None => SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
                     .from(dictionary.expect("checked"))
                     .filter(Expr::InSubquery {
                         expr: Box::new(col("d", "id")),
@@ -336,7 +397,8 @@ where
                         negated: false,
                     })
                     .into_query(),
-            ));
+            };
+            tables.push((text.clone(), body));
             let spelled = |t: &TermExpr, d: &str| case(vec![(eq(t.id.clone(), number(0)), t.lex.clone())], col(d, "value"));
             f.lex = spelled(&f, "df");
             v.lex = spelled(&v, "dv");
@@ -516,8 +578,19 @@ where
                 } else {
                     select.distinct()
                 };
+                // Each map read only between the least and greatest of the nodes' ids, tested on
+                // its stored index ([`crate::validator::sql::mapping::Among`]), then joined to
+                // them: the join alone, on the id each row makes, let DuckDB skip nothing, and a
+                // `sh:node` over `up:recommendedName` read every `up:fullName` of Swiss-Prot
+                // (1.2 M) for each window of 8,192 proteins.
+                let ids = self.reaches.as_ref().map(|_| -> Result<Query, SqlCompileError> {
+                    Ok(SelectBuilder::new(vec![item(col("n", "f_id"), "id")])
+                        .from(self.from(*nodes, "n")?)
+                        .into_query())
+                });
+                let ids = ids.transpose()?;
                 select
-                    .from(derived(self.triples.predicate_among_as(iri, subjects.as_ref(), true), "a"))
+                    .from(derived(self.triples.predicate_at(iri, subjects.as_ref(), true, ids.as_ref()), "a"))
                     .join(join(self.from(*nodes, "n")?, x("n").same(&s)))
                     .into_query()
             }
@@ -723,7 +796,13 @@ where
         relations: &[(&str, RelId)],
     ) -> Result<SelectBuilder, SqlCompileError> {
         let outer = self.spelled.replace(Some(BTreeSet::new()));
+        let sources = relations
+            .iter()
+            .filter_map(|(alias, rel)| select.relation(alias).map(|f| ((*alias).to_owned(), f.clone(), *rel)))
+            .collect();
+        let outer_sources = self.sources.replace(sources);
         let condition = self.pred(pred, scope);
+        self.sources.replace(outer_sources);
         let spelled = self.spelled.replace(outer).unwrap_or_default();
         for (alias, prefix) in spelled {
             let name = spelling(&alias, &prefix);
@@ -760,6 +839,55 @@ where
             select = select.join(left_join(derived(text.into_query(), &name), eq(col(&name, "id"), col(&alias, &id))));
         }
         Ok(select.filter(condition?))
+    }
+
+    /// Over a mapping, `e` an instance of the class `r` extends, tested among the nodes the
+    /// filter's own relation holds in `e`'s column: the class's instances read only at those
+    /// nodes' rows, of the vertex types they can be of ([`crate::validator::sql::mapping::Among`]).
+    /// Read whole, the extent was every instance of the class, each time a script ran: a table
+    /// of every protein of Swiss-Prot, and, validated a window of nodes at a time, the type
+    /// columns of every annotation again for each window (343 MB a class on the human proteome).
+    /// `None` where the test is the extent's ([`member`]).
+    ///
+    /// *What would reverse it:* a relation so large that reading its nodes twice, once for the
+    /// test and once for the filter, costs more than the extent.
+    fn member_among(&self, e: &AExpr, r: RelId, scope: &Scope) -> Result<Option<Expr>, SqlCompileError> {
+        let (Some(reaches), Op::Class(iri)) = (self.reaches.as_ref(), self.plan.op(r)) else {
+            return Ok(None);
+        };
+        let (alias, prefix) = match e {
+            AExpr::Col(Col::F) => (scope.row, "f"),
+            AExpr::Col(Col::V) => (scope.row, "v"),
+            AExpr::Col(Col::O) => match scope.other {
+                Some(other) => (other, "v"),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let sources = self.sources.borrow();
+        let Some((_, relation, rel)) = sources.iter().find(|(a, _, _)| a == alias) else {
+            return Ok(None);
+        };
+        let id = col(alias, &format!("{prefix}_id"));
+        let among = crate::validator::sql::mapping::Among {
+            ids: SelectBuilder::new(vec![item(col(alias, &format!("{prefix}_id")), "id")])
+                .from(relation.clone())
+                .into_query(),
+            types: reaches.of(*rel, prefix == "f"),
+        };
+        let extent = self.triples.class_extent_among(iri, Some(&among));
+        Ok(Some(known_true(and(
+            not_eq(id.clone(), number(0)),
+            Expr::InSubquery {
+                expr: Box::new(id),
+                subquery: Box::new(
+                    SelectBuilder::new(vec![SelectItem::UnnamedExpr(col("m", "n_id"))])
+                        .from(derived(extent, "m"))
+                        .into_query(),
+                ),
+                negated: false,
+            },
+        ))))
     }
 
     fn expr(&self, e: &AExpr, scope: &Scope) -> Result<TermExpr, SqlCompileError> {
@@ -845,6 +973,7 @@ where
                 &self.spell(&self.expr(b, scope)?),
             )?),
             Pred::Same(a, b) => self.expr(a, scope)?.same(&self.expr(b, scope)?),
+            Pred::Member(e, r) if let Some(test) = self.member_among(e, *r, scope)? => test,
             Pred::Member(e, r) => member(
                 self.expr(e, scope)?.key(),
                 self.from(*r, "m")?,
@@ -859,6 +988,25 @@ where
                 )
             },
         })
+    }
+}
+
+/// The predicate an operator tests its rows by.
+fn op_pred(op: &Op) -> Option<&Pred> {
+    match op {
+        Op::Filter(_, p) | Op::PairJoin { pred: p, .. } | Op::Count { counted: p, .. } => Some(p),
+        _ => None,
+    }
+}
+
+/// The relations `pred` tests a column of the row against ([`Pred::Member`] of a column), once
+/// per test.
+fn tested_by_column(pred: &Pred, out: &mut Vec<RelId>) {
+    match pred {
+        Pred::And(ps) | Pred::Or(ps) | Pred::ExactlyOne(ps) => ps.iter().for_each(|p| tested_by_column(p, out)),
+        Pred::Not(p) => tested_by_column(p, out),
+        Pred::Member(AExpr::Col(_), r) => out.push(*r),
+        _ => {},
     }
 }
 

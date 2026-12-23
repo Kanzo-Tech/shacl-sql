@@ -17,7 +17,7 @@
 //! dictionary a view of it.
 
 use crate::validator::sql::ast::{
-    SelectBuilder, and, boolean, case, cast, col, compare, cte_ref, derived, eq, function, is_not_null, is_null, item,
+    SelectBuilder, and, boolean, case, cast, col, compare, cte_ref, derived, eq, function, ident, is_not_null, is_null, item,
     number, query, scalar, string, table, union_all_of,
 };
 use crate::validator::sql::term::{BLANK, IRI, LITERAL, TRIPLE, TermExpr};
@@ -28,7 +28,7 @@ use sqlparser::parser::Parser;
 use crate::validator::sql::SqlCompileError;
 use crate::validator::sql::triples::relation as relation_name;
 use serde::Deserialize;
-use sqlparser::ast::{BinaryOperator, Expr, Query, SelectItem, TableFactor};
+use sqlparser::ast::{BinaryOperator, Expr, Query, SelectItem, SetExpr, TableFactor};
 
 /// The property graph and its mapping to RDF.
 #[derive(Debug, Clone, Deserialize)]
@@ -68,6 +68,30 @@ impl Vertex {
     fn may_hold(&self, value: &str) -> bool {
         self.min.as_deref().is_none_or(|min| min <= value) && self.max.as_deref().is_none_or(|max| value <= max)
     }
+}
+
+/// The nodes a read is for: `ids`, a query of one column `id`, their vertex ids, and the
+/// vertex types they can be of, when known. A map of a type outside them is not read, and a map
+/// of one is read only at the rows of those ids, tested on its stored index column.
+///
+/// The test is on the column, not on the id the row makes, because DuckDB then bounds the scan
+/// of the map by the least and greatest of the ids before it reads (join filter pushdown), and
+/// a Parquet reader skips every row group outside those bounds. That is what lets a validation
+/// of a few nodes read a few row groups of the graph, wherever it is stored: a local file, or
+/// one read by HTTP range requests.
+///
+/// A reader that joins the rows to the nodes afterwards needs only those bounds, not the test of
+/// each id ([`Self::within`]): a test of each id is a hash table of the ids for each map read,
+/// and DuckDB builds every one of a `UNION ALL` before it reads any, so Swiss-Prot's 21 maps of
+/// `up:citation` read for one window of 8,192 proteins took 60 MB for 21 tables of the same ids,
+/// and 40 MB bounded by them.
+///
+/// *What would reverse it:* an engine that pushes those bounds through an expression of the
+/// column; or storage without statistics per row group, where no bound skips anything.
+#[derive(Debug, Clone)]
+pub(crate) struct Among {
+    pub(crate) ids: Query,
+    pub(crate) types: Option<std::collections::BTreeSet<usize>>,
 }
 
 /// A vertex of a map: a type, and the column of the row's index in it.
@@ -233,9 +257,113 @@ impl Mapping {
         })
     }
 
+    /// The dictionary's rows of the ids `among` holds ([`Among`]): each vertex type's subject
+    /// read at those ids' rows alone, by its index column. The report's text was the dictionary
+    /// filtered by the results' ids, a test of the id each row makes, which the engine evaluates
+    /// after reading every subject of every type the results can be of: 128 MB for each window
+    /// of 8,192 proteins of the human proteome, whose results spell a few hundred nodes.
+    ///
+    /// One query per vertex type, for the host to run one after another: as one `UNION ALL`,
+    /// DuckDB held every branch's scan and semi-join at once, and the 66 types the human
+    /// proteome's results can be of ran out of 96 MB where each alone takes a few.
+    pub(crate) fn dictionary_at(&self, among: &Among) -> Result<Vec<Query>, SqlCompileError> {
+        let mut bodies = Vec::new();
+        for (at, v) in self.vertices.iter().enumerate() {
+            if among.types.as_ref().is_some_and(|t| !t.contains(&at)) {
+                continue;
+            }
+            let node = NodeRef {
+                vertex: at,
+                index: v.index.clone(),
+            };
+            let id = self.node("q", &node)?.id;
+            let m = PropertyMap {
+                table: v.table.clone(),
+                subject: node,
+                predicate: String::new(),
+                object: Object::Constant {
+                    iri: String::new(),
+                    id: None,
+                },
+            };
+            bodies.push(
+                SelectBuilder::new(vec![item(id, "id"), item(col("q", &v.subject), "value")])
+                    .from(table(&relation_name(&v.table)?, "q"))
+                    .filter(self.subject_among(&m, &among.ids, true)?)
+                    .into_query(),
+            );
+        }
+        Ok(bodies)
+    }
+
     /// The triples of one map, as the pair columns `s_*`, `o_*`; `p` too when `with_p`.
-    fn map(&self, m: &PropertyMap, dictionary: &TableFactor, with_p: bool) -> Result<Query, SqlCompileError> {
-        let from = source(&m.table)?;
+    /// The vertex ids the nodes of type `at` take: after its offset, and up to the next type's.
+    fn span(&self, at: usize) -> Result<(i64, Option<i64>), SqlCompileError> {
+        let v = self.vertex(at)?;
+        let next = self.vertices.iter().map(|w| w.offset).filter(|o| *o > v.offset).min();
+        Ok((v.offset, next))
+    }
+
+    /// Whether the subject of the map's row `q` is one of the ids `among` holds (a one-column
+    /// query): its index among theirs, less the offset, so that the test is on the stored
+    /// column, which the engine prunes by ([`Among`]).
+    /// When not `exact`, it is only between the least and greatest of them ([`Among`]).
+    fn subject_among(&self, m: &PropertyMap, among: &Query, exact: bool) -> Result<Expr, SqlCompileError> {
+        self.index_among(m, col("q", &m.subject.index), among, exact)
+    }
+
+    /// [`Self::subject_among`] of the index `index`, an expression of the map's subject index.
+    fn index_among(&self, m: &PropertyMap, index: Expr, among: &Query, exact: bool) -> Result<Expr, SqlCompileError> {
+        let (offset, next) = self.span(m.subject.vertex)?;
+        let id = col("a", "id");
+        let mut within = compare(id.clone(), BinaryOperator::Gt, number(offset));
+        if let Some(next) = next {
+            within = and(within, compare(id.clone(), BinaryOperator::LtEq, number(next)));
+        }
+        let of = |e: Expr| {
+            SelectBuilder::new(vec![SelectItem::UnnamedExpr(compare(e, BinaryOperator::Minus, number(offset + 1)))])
+                .from(derived(among.clone(), "a"))
+                .filter(within.clone())
+                .into_query()
+        };
+        let index = Box::new(cast_big(index));
+        Ok(if exact {
+            Expr::InSubquery { expr: index, subquery: Box::new(of(id)), negated: false }
+        } else {
+            Expr::Between {
+                expr: index,
+                negated: false,
+                low: Box::new(scalar(of(function("min", vec![id.clone()])))),
+                high: Box::new(scalar(of(function("max", vec![id])))),
+            }
+        })
+    }
+
+    /// The triples of one map, as the pair columns `s_*`, `o_*`, and `p` too when `with_p`; only
+    /// those whose subject is among the ids of `among`, or, when not `exact`, between the least
+    /// and greatest of them ([`Among`]).
+    fn map_among(
+        &self,
+        m: &PropertyMap,
+        dictionary: &TableFactor,
+        with_p: bool,
+        among: Option<&Query>,
+        exact: bool,
+    ) -> Result<Query, SqlCompileError> {
+        let mut from = source(&m.table)?;
+        // A logical source that is a query is tested inside it, before what it computes: an
+        // `UNNEST` of a list column, which DuckDB pushes no filter below, unnested the whole
+        // column for a test of a few rows (Swiss-Prot's 518 k `type` lists, per class tested).
+        if let (Some(among), TableFactor::Derived { subquery, .. }) = (among, &mut from)
+            && let SetExpr::Select(select) = subquery.body.as_mut()
+            && select.projection.iter().any(|p| projects(p, &m.subject.index))
+        {
+            let test = self.index_among(m, Expr::Identifier(ident(&m.subject.index)), among, exact)?;
+            select.selection = Some(match select.selection.take() {
+                Some(w) => and(w, test),
+                None => test,
+            });
+        }
         let subject = self.node("q", &m.subject)?;
         let (object, present) = match &m.object {
             Object::Literal { value, datatype, lang } => {
@@ -299,10 +427,11 @@ impl Mapping {
             items.push(item(string(&m.predicate), PREDICATE_COLUMN));
         }
         items.extend(object.items("o"));
-        Ok(SelectBuilder::new(items)
-            .from(from)
-            .filter(and(is_not_null(col("q", &m.subject.index)), present))
-            .into_query())
+        let mut condition = and(is_not_null(col("q", &m.subject.index)), present);
+        if let Some(among) = among {
+            condition = and(condition, self.subject_among(m, among, exact)?);
+        }
+        Ok(SelectBuilder::new(items).from(from).filter(condition).into_query())
     }
 
     /// The subjects, `n_*`, of the maps of `predicate` whose object is one of a set of nodes,
@@ -324,6 +453,7 @@ impl Mapping {
         class: &str,
         dictionary: &TableFactor,
         among: &str,
+        nodes: Option<&Among>,
     ) -> Result<Option<Query>, SqlCompileError> {
         let list = |column: &str| {
             scalar(
@@ -335,6 +465,10 @@ impl Mapping {
         let has = |column: &str, value: Expr| function("list_contains", vec![list(column), value]);
         let mut bodies = Vec::new();
         for m in self.maps.iter().filter(|m| m.predicate == predicate) {
+            if nodes.is_some_and(|n| n.types.as_ref().is_some_and(|t| !t.contains(&m.subject.vertex))) {
+                continue;
+            }
+            let ids = nodes.map(|n| &n.ids);
             let subject = self.node("q", &m.subject)?;
             let body = match &m.object {
                 Object::Constant { iri, id } if !self.may_be_subclass(iri, *id, class) => continue,
@@ -343,9 +477,11 @@ impl Mapping {
                         Some(id) => has("ids", number(*id)),
                         None => has("spelled", string(iri)),
                     };
-                    SelectBuilder::new(subject.items("n"))
-                        .from(source(&m.table)?)
-                        .filter(and(is_not_null(col("q", &m.subject.index)), member))
+                    let mut condition = and(is_not_null(col("q", &m.subject.index)), member);
+                    if let Some(ids) = ids {
+                        condition = and(condition, self.subject_among(m, ids, true)?);
+                    }
+                    SelectBuilder::new(subject.items("n")).from(source(&m.table)?).filter(condition)
                 }
                 _ => {
                     let o = TermExpr::columns("t", "o");
@@ -357,7 +493,7 @@ impl Mapping {
                         and(o.is_kind(IRI), has("spelled", o.lex.clone())),
                     );
                     SelectBuilder::new(TermExpr::columns("t", "s").items("n"))
-                        .from(derived(self.map(m, dictionary, false)?, "t"))
+                        .from(derived(self.map_among(m, dictionary, false, ids, true)?, "t"))
                         .filter(member)
                 }
             };
@@ -368,7 +504,7 @@ impl Mapping {
 
     /// The pairs of every map with `predicate`, or every map's triples when `None`.
     pub(crate) fn triples(&self, predicate: Option<&str>, dictionary: &TableFactor) -> Result<Query, SqlCompileError> {
-        self.triples_among(predicate, None, dictionary, false)
+        self.triples_among(predicate, None, dictionary, false, None)
     }
 
     /// Whether one group of maps, of one predicate and one vertex type of subjects, makes no
@@ -407,13 +543,15 @@ impl Mapping {
     }
 
     /// [`Self::triples`] of the maps whose subjects are of the vertex types `subjects`, or of
-    /// every map when `None`.
+    /// every map when `None`; read only between the least and greatest of the ids `among`
+    /// holds, for a reader that joins the triples to those nodes after ([`Among`]).
     pub(crate) fn triples_among(
         &self,
         predicate: Option<&str>,
         subjects: Option<&std::collections::BTreeSet<usize>>,
         dictionary: &TableFactor,
         bag: bool,
+        among: Option<&Query>,
     ) -> Result<Query, SqlCompileError> {
         // A set, with `DISTINCT` only where a triple can come twice ([`Self::is_set`]), and
         // only over that group of maps: a `DISTINCT` over every pair of a predicate was one
@@ -430,7 +568,7 @@ impl Mapping {
         for group in groups.values() {
             let mut parts = Vec::new();
             for m in group {
-                parts.push(self.map(m, dictionary, predicate.is_none())?.body.as_ref().clone());
+                parts.push(self.map_among(m, dictionary, predicate.is_none(), among, false)?.body.as_ref().clone());
             }
             let union = union_all_of(parts, true).expect("a group has a map");
             bodies.push(match bag || self.is_set(group) {
@@ -476,6 +614,15 @@ fn spelled_iri(value: Expr) -> TermExpr {
         lex: value,
         datatype: string(""),
         lang: string(""),
+    }
+}
+
+/// Whether the item projects the column `name` of its `FROM` as itself.
+fn projects(item: &SelectItem, name: &str) -> bool {
+    match item {
+        SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value == name,
+        SelectItem::ExprWithAlias { expr: Expr::Identifier(i), alias } => i.value == name && alias.value == name,
+        _ => false,
     }
 }
 
