@@ -1,9 +1,13 @@
 {
   "name": "@kanzo-tech/shacl-sql",
-  "version": "0.0.0",
-  "private": true,
+  "version": "0.1.0",
   "description": "shacl-sql in the browser: SHACL validated, and its Shape Fragment written, through SQL on the page's DuckDB; and a fragment of a GraphAr graph written back as GraphAr.",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Kanzo-Tech/shacl-sql.git",
+    "directory": "js"
+  },
   "type": "module",
   "exports": {
     ".": {
