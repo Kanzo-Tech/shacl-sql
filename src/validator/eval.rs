@@ -115,7 +115,7 @@ pub fn validate<S>(schema: &IRSchema, store: &S) -> Result<ValidationReport, Val
 where
     S: NeighsRDF<Term = Term>,
 {
-    report(schema, &denote(schema, false)?, store, None)
+    report(schema, &denote(schema, false, None)?, store, None)
 }
 
 /// Validates `store` against `schema` with the focus nodes of every shape
@@ -125,7 +125,7 @@ where
     S: NeighsRDF<Term = Term>,
 {
     let focus: Vec<Term> = focus.iter().map(|n| Term::from(n.clone())).collect();
-    report(schema, &denote(schema, true)?, store, Some(&focus))
+    report(schema, &denote(schema, true, None)?, store, Some(&focus))
 }
 
 /// Validates `store` against one shape and its property shapes: `focus` when

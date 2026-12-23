@@ -16,6 +16,13 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+# The TypeScript of every value that crosses, derived from the struct it describes.
+tsify = { version = "0.5", default-features = false, features = ["js"] }
+# A Turtle syntax error, placed: rudof's own error carries no position.
+oxttl = "0.2"
+prefixmap = "=0.3.50"
 # The browser's randomness for the crates that ask for some (oxrdf's blank node labels).
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }

@@ -6,7 +6,7 @@
 //! reads the same plan, and the W3C suite holds the two reports equal.
 //!
 //! ```text
-//! validate(&IRSchema, triples: &str, focus: Option<&str>, &impl SqlEngine).await -> ValidationReport
+//! validate(&IRSchema, triples: &str, focus: Option<&str>, shape: Option<ShapeLabelIdx>, &impl SqlEngine).await -> ValidationReport
 //! fragment(&IRSchema, triples: &str, focus: Option<&str>, into: &str, conforming: Option<&str>, &impl SqlEngine).await -> Vec<Unchecked>
 //! ```
 //!
@@ -50,7 +50,7 @@ pub use mapping::{Mapping, NodeRef, Object, PropertyMap, Spec, Vertex};
 pub use render::RESULT_COLUMNS;
 
 use crate::algebra::{self, DenoteError, Plan, Unchecked, denote};
-use shacl::ir::IRSchema;
+use shacl::ir::{IRSchema, ShapeLabelIdx};
 use crate::validator::report::ValidationReport;
 use dialect::{Dialect, DuckDb};
 use plan::SqlPlan;
@@ -92,14 +92,16 @@ impl From<DenoteError> for SqlCompileError {
 /// A shape with targets yields the checks of its components and of its
 /// property shapes; a shape without targets is reached only through another
 /// (as a property shape, or by `sh:node`, `sh:and`, …). Deactivated shapes
-/// yield nothing and conform everywhere.
+/// yield nothing and conform everywhere. `shape` validates that shape alone, over every target
+/// it declares ([`denote`]'s `only`).
 pub async fn validate<E: SqlEngine>(
     schema: &IRSchema,
     triples: &str,
     focus: Option<&str>,
+    shape: Option<ShapeLabelIdx>,
     engine: &E,
 ) -> Result<ValidationReport, SqlError<E::Error>> {
-    compile(schema, &Triples::new(triples, focus)?, &DuckDb)?
+    compile(schema, shape, &Triples::new(triples, focus)?, &DuckDb)?
         .run(engine)
         .await
 }
@@ -113,7 +115,7 @@ pub async fn validate_encoded<E: SqlEngine>(
     focus: Option<&str>,
     engine: &E,
 ) -> Result<ValidationReport, SqlError<E::Error>> {
-    compile(schema, &Triples::new(triples, focus)?.with_dictionary(dictionary)?, &DuckDb)?
+    compile(schema, None, &Triples::new(triples, focus)?.with_dictionary(dictionary)?, &DuckDb)?
         .run(engine)
         .await
 }
@@ -126,17 +128,22 @@ pub async fn validate_mapped<E: SqlEngine>(
     focus: Option<&str>,
     engine: &E,
 ) -> Result<ValidationReport, SqlError<E::Error>> {
-    compile(schema, &Triples::mapped(mapping, focus)?, &DuckDb)?.run(engine).await
+    compile(schema, None, &Triples::mapped(mapping, focus)?, &DuckDb)?.run(engine).await
 }
 
 /// The script [`validate_mapped`] runs, rendered: the setup, the statements and the teardown.
 pub fn script_mapped(schema: &IRSchema, mapping: Mapping) -> Result<Vec<String>, SqlCompileError> {
-    let plan = compile(schema, &Triples::mapped(mapping, None)?, &DuckDb)?;
+    let plan = compile(schema, None, &Triples::mapped(mapping, None)?, &DuckDb)?;
     Ok(plan.setup.into_iter().chain(plan.statements).chain(plan.teardown).collect())
 }
 
-fn compile<D: Dialect>(schema: &IRSchema, triples: &Triples, dialect: &D) -> Result<SqlPlan, SqlCompileError> {
-    let plan = denote(schema, triples.scope().is_some())?;
+fn compile<D: Dialect>(
+    schema: &IRSchema,
+    only: Option<ShapeLabelIdx>,
+    triples: &Triples,
+    dialect: &D,
+) -> Result<SqlPlan, SqlCompileError> {
+    let plan = denote(schema, triples.scope().is_some(), only)?;
     let roots: Vec<_> = plan.checks.iter().map(|c| c.rows).collect();
     let mut renderer = Renderer::new(&plan, triples, dialect);
     let mut tables = renderer.tables(&roots)?;
@@ -409,7 +416,7 @@ ex:T{i} a sh:NodeShape ; sh:class ex:K{i} ; sh:property [ sh:path ex:t{i} ; sh:m
     /// apart from another's, left out.
     fn script(shapes: &str) -> Vec<String> {
         let schema = IRSchema::from_str(shapes, &RDFFormat::Turtle, None, &ReaderMode::Strict).expect("shapes compile");
-        let plan = compile(&schema, &Triples::new("triples", None).unwrap(), &DuckDb).expect("a plan");
+        let plan = compile(&schema, None, &Triples::new("triples", None).unwrap(), &DuckDb).expect("a plan");
         assert!(plan.unchecked.is_empty(), "{:?}", plan.unchecked);
         let run = plan
             .setup

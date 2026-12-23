@@ -2,19 +2,25 @@
   "name": "@kanzo-tech/shacl-sql",
   "version": "0.0.0",
   "private": true,
-  "description": "The host side of shacl-sql over an Apache GraphAr graph: a Shape Fragment written back as GraphAr.",
+  "description": "shacl-sql in the browser: SHACL validated, and its Shape Fragment written, through SQL on the page's DuckDB; and a fragment of a GraphAr graph written back as GraphAr.",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "types": "./pkg/shacl_sql_wasm.d.ts",
+      "default": "./pkg/shacl_sql_wasm.js"
+    },
+    "./subset": {
+      "types": "./dist/subset.d.ts",
+      "default": "./dist/subset.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "pkg"
   ],
   "scripts": {
+    "build:wasm": "cd ../wasm && RUSTFLAGS='--cfg getrandom_backend=\"wasm_js\"' cargo build --release --target wasm32-unknown-unknown && wasm-bindgen --target web --out-dir ../js/pkg target/wasm32-unknown-unknown/release/shacl_sql_wasm.wasm",
     "build": "tsc",
     "typecheck": "tsc --noEmit"
   },
@@ -25,5 +31,10 @@
     "@duckdb/node-api": "^1.5.5-r.5",
     "@kanzo-tech/graphar": "^0.1.0-alpha.9",
     "typescript": "^5.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@kanzo-tech/graphar": {
+      "optional": true
+    }
   }
 }

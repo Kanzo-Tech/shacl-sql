@@ -9,7 +9,7 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { attach } from '@kanzo-tech/graphar';
 import { rdf } from '@kanzo-tech/graphar/rdf';
 import { initWriter } from '@kanzo-tech/graphar/write';
-import { subset } from '../dist/index.js';
+import { subset } from '../dist/subset.js';
 
 const [pkg, shapes, dir, entry, mappingFile, out, memory = '2GB'] = process.argv.slice(2);
 const { initSync, compile_fragment } = await import(`${pkg}/shacl_sql_wasm.js`);
