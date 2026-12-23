@@ -218,11 +218,15 @@ impl<'a> Denoter<'a> {
         if parts.is_empty() {
             return Ok(None);
         }
-        let targets = self.distinct_union(parts, Sort::Nodes)?;
-        Ok(Some(match self.scope {
-            Some(scope) => self.op(Op::Filter(targets, Pred::Member(Expr::f(), scope)))?,
-            None => targets,
-        }))
+        // Within a scope, the scope's nodes that are targets: the targets are tested at the
+        // scope's nodes, and never listed whole. A host that validates a graph a window of nodes
+        // at a time then reads, for each window, the targets among its nodes, not every
+        // instance of every targeted class again.
+        if let Some(scope) = self.scope {
+            let tests = parts.into_iter().map(|t| Pred::Member(Expr::f(), t)).collect();
+            return Ok(Some(self.op(Op::Filter(scope, Pred::or(tests)))?));
+        }
+        Ok(Some(self.distinct_union(parts, Sort::Nodes)?))
     }
 
     fn target(&mut self, target: &Target<IRNodeExpr>) -> Result<RelId, DenoteError> {

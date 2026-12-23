@@ -144,6 +144,9 @@ fn compile<D: Dialect>(schema: &IRSchema, triples: &Triples, dialect: &D) -> Res
     tables.extend(reports);
     let query = Statement::Query(Box::new(query));
     // Rendering has named every constant: their lookup goes first.
+    for (k, closure) in triples.closures().into_iter().enumerate() {
+        tables.insert(k, closure);
+    }
     if let Some(constants) = triples.constants() {
         tables.insert(0, constants);
     }
@@ -225,6 +228,9 @@ fn compile_fragment<D: Dialect>(
     let mut statements = vec![create(into, renderer.fragment(root)?)?];
     if let Some(conforming) = conforming {
         statements.push(create(conforming, renderer.subjects(nodes)?)?);
+    }
+    for (k, closure) in triples.closures().into_iter().enumerate() {
+        tables.insert(k, closure);
     }
     if let Some(constants) = triples.constants() {
         tables.insert(0, constants);

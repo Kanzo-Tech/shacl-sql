@@ -36,7 +36,7 @@ use crate::validator::sql::ast::{
 };
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, TermExpr, encode_object};
 use rudof_rdf::rdf_core::term::Object;
-use crate::validator::sql::mapping::Mapping;
+use crate::validator::sql::mapping::{Among, Mapping};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +78,9 @@ pub(crate) struct Triples {
     named: RefCell<BTreeSet<String>>,
     /// That table's name.
     constants_name: String,
+    /// Over a mapping, the subclass closure of each class a class extent reads, as the lists of
+    /// [`Self::class_extent`], each a table of the script ([`Self::closures`]), by class.
+    closures: RefCell<std::collections::BTreeMap<String, (String, Query)>>,
     /// The name of the view of a mapped graph's dictionary ([`Self::view`]): one definition
     /// the script reads by name, where inlining its union of every vertex table into each
     /// lookup made the report query megabytes long.
@@ -104,6 +107,7 @@ impl Triples {
             dictionary: None,
             named: RefCell::default(),
             constants_name: String::new(),
+            closures: RefCell::default(),
             dictionary_name: String::new(),
         })
     }
@@ -120,6 +124,7 @@ impl Triples {
             dictionary: None,
             named: RefCell::default(),
             constants_name: format!("shacl_nodes_{n}"),
+            closures: RefCell::default(),
             dictionary_name: format!("shacl_dictionary_{n}"),
         })
     }
@@ -153,6 +158,14 @@ impl Triples {
                 .filter(one_of(col("d", "value"), values))
                 .into_query(),
         ))
+    }
+
+    /// The tables of the subclass closures class extents read, after [`Self::constants`], whose
+    /// table they read. A class's closure is the same wherever its extent is tested; inline, each
+    /// test recomputed it, and three tests of one `sh:or` held three joins of every
+    /// `rdfs:subClassOf` edge at once (Swiss-Prot's 371 k, half of one window's 128 MB).
+    pub(crate) fn closures(&self) -> Vec<(String, Query)> {
+        self.closures.borrow().values().cloned().collect()
     }
 
     /// Whether the pairs of a predicate are a set as read, with no `DISTINCT`: over a mapping
@@ -276,6 +289,19 @@ impl Triples {
         subjects: Option<&std::collections::BTreeSet<usize>>,
         bag: bool,
     ) -> Query {
+        self.predicate_at(predicate, subjects, bag, None)
+    }
+
+    /// [`Self::predicate_among_as`], over a mapping read only between the least and greatest of
+    /// the subject ids `among` holds, for a reader that joins the pairs to them after (see
+    /// [`Among`]).
+    pub(crate) fn predicate_at(
+        &self,
+        predicate: &IriS,
+        subjects: Option<&std::collections::BTreeSet<usize>>,
+        bag: bool,
+        among: Option<&Query>,
+    ) -> Query {
         match &self.source {
             Source::Mapping(m) => m
                 .triples_among(
@@ -283,6 +309,7 @@ impl Triples {
                     subjects,
                     &self.dictionary_factor("d").expect("a mapping has one"),
                     bag,
+                    among,
                 )
                 .expect("checked in mapped"),
             Source::Table(_) => self.predicate(predicate),
@@ -375,15 +402,31 @@ impl Triples {
     /// The SHACL instances of `class` (SHACL §1.1): the subjects of
     /// `rdf:type C` for `class` and every class below it by `rdfs:subClassOf`.
     pub(crate) fn class_extent(&self, class: &IriS) -> Query {
+        self.class_extent_among(class, None)
+    }
+
+    /// [`Self::class_extent`], over a mapping only the instances among the nodes `among`.
+    pub(crate) fn class_extent_among(&self, class: &IriS, among: Option<&Among>) -> Query {
         let class_term = self.constant(&[IRI.to_owned(), class.as_str().to_owned(), String::new(), String::new()]);
         // WITH RECURSIVE sub AS (class UNION the subclasses of a sub)
         let seed = SelectBuilder::new(class_term.items("c"));
+        // The edges as a bag: the recursive `UNION` removes what comes twice, after the join to
+        // the few classes reached so far. A set, each group's `DISTINCT` hashed every
+        // `rdfs:subClassOf` edge first (Swiss-Prot's 371 k, 87 MB for a closure of one class).
+        // And a semi-join of the edges to the classes reached, by key, not a join: DuckDB 2.0
+        // built the join's hash table on the edges, which held all of Swiss-Prot's under 64 MB
+        // where the semi-join's holds the few classes reached.
         let step = SelectBuilder::new(TermExpr::columns("e", "s").items("c"))
-            .from(derived(self.predicate(&RdfsVocab::rdfs_subclass_of_str()), "e"))
-            .join(join(
-                cte_ref("sub", "sub"),
-                TermExpr::columns("e", "o").same(&TermExpr::columns("sub", "c")),
-            ));
+            .from(derived(self.predicate_among_as(&RdfsVocab::rdfs_subclass_of_str(), None, true), "e"))
+            .filter(Expr::InSubquery {
+                expr: Box::new(TermExpr::columns("e", "o").key()),
+                subquery: Box::new(
+                    SelectBuilder::new(vec![SelectItem::UnnamedExpr(TermExpr::columns("sub", "c").key())])
+                        .from(cte_ref("sub", "sub"))
+                        .into_query(),
+                ),
+                negated: false,
+            });
         let sub = query(union(seed.into_set_expr(), step.into_set_expr(), false));
         if let Source::Mapping(m) = &self.source {
             let dictionary = self.dictionary_factor("d").expect("a mapping has one");
@@ -413,8 +456,17 @@ impl Triples {
                 ),
             ])
             .into_query();
+            let name = {
+                let mut closures = self.closures.borrow_mut();
+                let next = format!("{}_class{}", self.constants_name, closures.len());
+                closures
+                    .entry(class.as_str().to_owned())
+                    .or_insert_with(|| (next, with(vec![cte("sub", sub.clone())], true, lists.clone())))
+                    .0
+                    .clone()
+            };
             let typed = m
-                .instances(RdfVocab::rdf_type().as_str(), class.as_str(), &dictionary, "classes")
+                .instances(RdfVocab::rdf_type().as_str(), class.as_str(), &dictionary, &name, among)
                 .expect("checked in mapped");
             let instances = match typed {
                 Some(typed) => SelectBuilder::new(TermExpr::columns("i", "n").items("n"))
@@ -426,11 +478,7 @@ impl Triples {
                     .from(derived(self.predicate(&RdfVocab::rdf_type()), "i"))
                     .into_query(),
             };
-            return with(
-                vec![cte("sub", sub), cte("classes", lists)],
-                true,
-                instances,
-            );
+            return instances;
         }
         let instances = SelectBuilder::new(TermExpr::columns("t", "s").items("n"))
             .distinct()

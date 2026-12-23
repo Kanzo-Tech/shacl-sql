@@ -14,13 +14,22 @@
 //! *What would reverse it:* a mapping whose node ids do not name their vertex type (an id
 //! shared by two types), where the set no longer bounds the lookup.
 
-use crate::algebra::{Op, Plan, RelId};
+use crate::algebra::{Col, Expr, Op, Plan, Pred, RelId};
 use crate::validator::sql::mapping::{Mapping, Object};
 use rudof_rdf::rdf_core::vocabs::RdfVocab;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 pub(crate) type Reach = Option<BTreeSet<usize>>;
+
+/// The types both allow: `None` allows every type.
+fn meet(a: &Reach, b: &Reach) -> Reach {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.intersection(b).copied().collect()),
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (None, None) => None,
+    }
+}
 
 fn join(a: &Reach, b: &Reach) -> Reach {
     match (a, b) {
@@ -122,6 +131,17 @@ impl<'a> Reaches<'a> {
         (subjects, objects)
     }
 
+    /// The types `pred` holds the column `c` of a row it keeps to: those of the relations it
+    /// is a member of. `None` where it holds it to none.
+    fn forced(&self, pred: &Pred, c: Col) -> Reach {
+        match pred {
+            Pred::Member(Expr::Col(col), r) if *col == c => self.both(*r).0,
+            Pred::Or(ps) => ps.iter().fold(none(), |acc, p| join(&acc, &self.forced(p, c))),
+            Pred::And(ps) => ps.iter().fold(None, |acc, p| meet(&acc, &self.forced(p, c))),
+            _ => None,
+        }
+    }
+
     fn compute(&self, id: RelId) -> (Reach, Reach) {
         let both = |r: Reach| (r.clone(), r);
         match self.plan.op(id) {
@@ -143,7 +163,14 @@ impl<'a> Reaches<'a> {
                 let (rf, rv) = self.both(*r);
                 (join(&f, &rf), join(&v, &rv))
             }),
-            Op::Distinct(r) | Op::Filter(r, _) | Op::RowPairs(r) => self.both(*r),
+            // A filter keeps the nodes its predicate says are members of a relation: of that
+            // relation's types too. Within a scope, a shape's focus nodes are the scope's nodes
+            // that are targets, of the target classes' types, where the scope's could be any.
+            Op::Filter(r, pred) => {
+                let (f, v) = self.both(*r);
+                (meet(&f, &self.forced(pred, Col::F)), meet(&v, &self.forced(pred, Col::V)))
+            },
+            Op::Distinct(r) | Op::RowPairs(r) => self.both(*r),
             Op::Restrict { pairs, .. } => self.both(*pairs),
             Op::Repeat { rel, .. } => self.both(*rel),
             Op::PairRows { pairs, .. } => self.both(*pairs),
