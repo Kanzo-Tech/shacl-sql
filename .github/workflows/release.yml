@@ -1,0 +1,90 @@
+name: release
+
+# Publishes `@kanzo-tech/shacl-sql` to npm when a GitHub Release is published. The release is
+# the decision, made by a person, and this workflow only carries it out: no version PR, no
+# CHANGELOG. The release body is the release notes.
+#
+# THE TAG DECIDES THE VERSION, and `check` refuses a tag that disagrees with the committed
+# versions: `v0.1.0` needs Cargo.toml, wasm/Cargo.toml and js/package.json at `0.1.0`. Bump them
+# in a commit, merge it, then tag that commit.
+#
+# A prerelease tag (`v0.2.0-rc.1`) publishes under its identifier as the dist-tag (`rc`), so
+# `latest` stays where it was.
+#
+# SECRET the owner adds (Settings -> Secrets and variables -> Actions):
+#   NPM_TOKEN   an npm automation token that can publish under @kanzo-tech
+# npm provenance is on: the job has `id-token: write`, and npm rejects (422) a package whose
+# `repository.url` does not match this repository. It does.
+#
+# What would reverse it: a second published artifact (the crate on crates.io) adds a job beside
+# `npm`, as graphar's release does; nothing here changes for it.
+
+on:
+  release:
+    types: [published]
+
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: The tag is the version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag, Cargo.toml files and package.json agree
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_NAME" = "$version" ]; then
+            echo "tag \`$GITHUB_REF_NAME\` does not start with v" >&2
+            exit 1
+          fi
+          bad=0
+          for manifest in Cargo.toml wasm/Cargo.toml; do
+            found="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest" | head -1)"
+            echo "  $manifest $found"
+            [ "$found" = "$version" ] || { echo "$manifest is $found, the tag says $version" >&2; bad=1; }
+          done
+          found="$(jq -r .version js/package.json)"
+          echo "  js/package.json $found"
+          [ "$found" = "$version" ] || { echo "js/package.json is $found, the tag says $version" >&2; bad=1; }
+          exit $bad
+
+  npm:
+    name: Publish to npm
+    needs: [check]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Signs the provenance statement.
+      id-token: write
+    defaults:
+      run:
+        working-directory: js
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+      - run: rustup target add wasm32-unknown-unknown
+      - name: wasm-bindgen-cli, at the version of the crate
+        run: cargo install --locked --version "$(sed -n 's/^wasm-bindgen = "=\(.*\)"$/\1/p' ../wasm/Cargo.toml)" wasm-bindgen-cli
+      - run: npm ci
+      # "." is the wasm, built into `pkg/`; "./subset" is TypeScript, built into `dist/`.
+      - run: npm run build:wasm
+      - run: npm run build
+      - name: Publish
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          case "$version" in
+            *-*) tag="${version#*-}"; tag="${tag%%.*}" ;;
+            *)   tag="latest" ;;
+          esac
+          npm publish --access public --provenance --tag "$tag"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

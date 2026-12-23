@@ -60,8 +60,10 @@ impl From<SortError> for DenoteError {
 ///
 /// When `scoped`, each shape's focus nodes are its targets among
 /// [`Op::Scope`], the nodes the host restricts validation to; the data the
-/// paths read stays the whole graph.
-pub fn denote(schema: &IRSchema, scoped: bool) -> Result<Plan, DenoteError> {
+/// paths read stays the whole graph. `only` keeps the targets of that one shape: what it
+/// reaches is checked as before, and a shape only the others targeted yields no check, so the
+/// report holds the whole report's results for `only`'s targets.
+pub fn denote(schema: &IRSchema, scoped: bool, only: Option<ShapeLabelIdx>) -> Result<Plan, DenoteError> {
     let mut d = Denoter::new(schema, profile::members(), false)?;
     if scoped {
         d.scope = Some(d.op(Op::Scope)?);
@@ -71,6 +73,7 @@ pub fn denote(schema: &IRSchema, scoped: bool) -> Result<Plan, DenoteError> {
         .filter_map(|(id, _)| schema.get_idx(id).copied())
         .collect();
     shapes.sort_unstable();
+    shapes.retain(|idx| only.is_none_or(|only| only == *idx));
     for idx in shapes {
         let shape = d.shape(idx)?;
         if crate::upstream::deactivated(shape).unwrap_or(false) {

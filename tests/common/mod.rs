@@ -21,5 +21,5 @@ pub fn validate_with_duckdb(data: &OxigraphInMemory, schema: &IRSchema) -> Resul
             .map_err(|e| e.to_string());
     }
     engine.load_triples("triples", data).map_err(|e| e.to_string())?;
-    futures::executor::block_on(validate(schema, "triples", None, &engine)).map_err(|e| e.to_string())
+    futures::executor::block_on(validate(schema, "triples", None, None, &engine)).map_err(|e| e.to_string())
 }
