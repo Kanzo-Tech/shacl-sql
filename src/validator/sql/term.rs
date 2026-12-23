@@ -22,8 +22,9 @@
 
 use crate::validator::sql::SqlCompileError;
 use crate::validator::sql::ast::{
-    and, and_all, boolean, case, col, compare, eq, function, item, not_eq, null, number, one_of, string,
+    and, and_all, boolean, case, cast, col, compare, eq, function, item, not_eq, null, number, one_of, string,
 };
+use sqlparser::ast::{CastKind, DataType};
 use crate::validator::sql::dialect::{CastTarget, Dialect};
 use oxrdf::{BaseDirection, BlankNode, Literal, NamedNode, Term};
 use rudof_iri::IriS;
@@ -234,6 +235,29 @@ impl TermExpr {
     /// RDF term equality.
     pub(crate) fn same(&self, other: &TermExpr) -> Expr {
         and_all(self.parts().into_iter().zip(other.parts()).map(|(a, b)| eq(a, b)))
+    }
+
+    /// One text that is the same for two terms exactly when [`Self::same`] holds of them: a
+    /// node's id, or, for a term with no id, its four spelled parts (a kind is a letter, so the
+    /// two never meet). `NULL` when a part is. A membership test is then `key IN (SELECT key
+    /// …)`, an uncorrelated semi-join whose hash table is the members'; the correlated
+    /// `EXISTS` on five columns it replaces is planned by DuckDB as a delim join that buffers
+    /// every row tested (1.8 GB for a Shape Fragment of the human proteome).
+    ///
+    /// *What would reverse it:* two terms of one id that differ (a node spelled beside its id).
+    pub(crate) fn key(&self) -> Expr {
+        let concat = |a: Expr, b: Expr| compare(a, BinaryOperator::StringConcat, b);
+        let sep = || string("\u{1}");
+        let spelled = [self.lex.clone(), self.datatype.clone(), self.lang.clone()]
+            .into_iter()
+            .fold(self.kind.clone(), |acc, part| concat(concat(acc, sep()), part));
+        case(
+            vec![(
+                not_eq(self.id.clone(), number(0)),
+                cast(self.id.clone(), DataType::Varchar(None), CastKind::Cast),
+            )],
+            spelled,
+        )
     }
 
     pub(crate) fn is_kind(&self, kind: &str) -> Expr {

@@ -167,14 +167,49 @@ impl Mapping {
         self.dictionary_of(None)
     }
 
+    /// Whether the class `iri` (a mapping's constant, with its vertex id `id` where it is a
+    /// vertex) can be `class` or one of its subclasses. The closure is the data's, so this is
+    /// decided at compile time only by what cannot be in it: a class other than `class` is in
+    /// it only as the subject of an `rdfs:subClassOf` triple, and a mapped subject is a vertex
+    /// of a type some map of `rdfs:subClassOf` reads its subjects from. A constant class that is
+    /// no such vertex is out, with its whole table, before the data is read.
+    pub(crate) fn may_be_subclass(&self, iri: &str, id: Option<i64>, class: &str) -> bool {
+        let sub_class_of = rudof_rdf::rdf_core::vocabs::RdfsVocab::rdfs_subclass_of_str();
+        iri == class
+            || id.and_then(|id| self.vertex_of(id)).is_some_and(|t| {
+                self.maps
+                    .iter()
+                    .any(|m| m.predicate == sub_class_of.as_str() && m.subject.vertex == t)
+            })
+    }
+
+
+    /// The vertex type of the id `id`: the one whose ids, after its offset, it falls among.
+    pub(crate) fn vertex_of(&self, id: i64) -> Option<usize> {
+        self.vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.offset < id)
+            .max_by_key(|(_, v)| v.offset)
+            .map(|(at, _)| at)
+    }
+
+    /// The part of the dictionary of the vertex types `types` (see [`crate::validator::sql::reach`]).
+    pub(crate) fn dictionary_among(&self, types: &std::collections::BTreeSet<usize>) -> Result<Query, SqlCompileError> {
+        self.dictionary_where(|at, _| types.contains(&at))
+    }
+
     /// The part of the dictionary that may hold `values`: the types whose subject bounds admit
     /// one of them; every type when `values` is `None`.
     pub(crate) fn dictionary_of(&self, values: Option<&[&str]>) -> Result<Query, SqlCompileError> {
+        self.dictionary_where(|_, v| values.is_none_or(|values| values.iter().any(|x| v.may_hold(x))))
+    }
+
+    /// The dictionary of the vertex types `keep` admits.
+    fn dictionary_where(&self, keep: impl Fn(usize, &Vertex) -> bool) -> Result<Query, SqlCompileError> {
         let mut bodies = Vec::new();
         for (at, v) in self.vertices.iter().enumerate() {
-            if let Some(values) = values
-                && !values.iter().any(|x| v.may_hold(x))
-            {
+            if !keep(at, v) {
                 continue;
             }
             let node = self.node(
@@ -286,6 +321,7 @@ impl Mapping {
     pub(crate) fn instances(
         &self,
         predicate: &str,
+        class: &str,
         dictionary: &TableFactor,
         among: &str,
     ) -> Result<Option<Query>, SqlCompileError> {
@@ -301,6 +337,7 @@ impl Mapping {
         for m in self.maps.iter().filter(|m| m.predicate == predicate) {
             let subject = self.node("q", &m.subject)?;
             let body = match &m.object {
+                Object::Constant { iri, id } if !self.may_be_subclass(iri, *id, class) => continue,
                 Object::Constant { iri, id } => {
                     let member = match id {
                         Some(id) => has("ids", number(*id)),
@@ -331,11 +368,78 @@ impl Mapping {
 
     /// The pairs of every map with `predicate`, or every map's triples when `None`.
     pub(crate) fn triples(&self, predicate: Option<&str>, dictionary: &TableFactor) -> Result<Query, SqlCompileError> {
-        let mut bodies = Vec::new();
+        self.triples_among(predicate, None, dictionary, false)
+    }
+
+    /// Whether one group of maps, of one predicate and one vertex type of subjects, makes no
+    /// triple twice: two maps can make one triple only with objects that may be equal (not two
+    /// distinct constants), and one map only when it is not a column of its vertex type's own
+    /// table read row by row (an edge table, an unnested list).
+    ///
+    /// *What would reverse it:* a vertex table with two rows of one index.
+    fn is_set(&self, group: &[&PropertyMap]) -> bool {
+        let row_wise = |m: &PropertyMap| {
+            self.vertices.get(m.subject.vertex).is_some_and(|v| v.table == m.table && v.index == m.subject.index)
+        };
+        let constants: Option<std::collections::BTreeSet<&str>> = group
+            .iter()
+            .map(|m| match &m.object {
+                Object::Constant { iri, .. } if row_wise(m) => Some(iri.as_str()),
+                _ => None,
+            })
+            .collect();
+        match group {
+            [m] => row_wise(m),
+            _ => constants.is_some_and(|c| c.len() == group.len()),
+        }
+    }
+
+    /// Whether the triples of `predicate` with subjects among `subjects` are a set as each map
+    /// reads them, with no `DISTINCT` ([`Self::is_set`]).
+    pub(crate) fn is_set_among(&self, predicate: &str, subjects: Option<&std::collections::BTreeSet<usize>>) -> bool {
+        let mut groups: std::collections::BTreeMap<usize, Vec<&PropertyMap>> = Default::default();
         for m in &self.maps {
-            if predicate.is_none_or(|p| p == m.predicate) {
-                bodies.push(self.map(m, dictionary, predicate.is_none())?.body.as_ref().clone());
+            if predicate == m.predicate && subjects.is_none_or(|s| s.contains(&m.subject.vertex)) {
+                groups.entry(m.subject.vertex).or_default().push(m);
             }
+        }
+        groups.values().all(|g| self.is_set(g))
+    }
+
+    /// [`Self::triples`] of the maps whose subjects are of the vertex types `subjects`, or of
+    /// every map when `None`.
+    pub(crate) fn triples_among(
+        &self,
+        predicate: Option<&str>,
+        subjects: Option<&std::collections::BTreeSet<usize>>,
+        dictionary: &TableFactor,
+        bag: bool,
+    ) -> Result<Query, SqlCompileError> {
+        // A set, with `DISTINCT` only where a triple can come twice ([`Self::is_set`]), and
+        // only over that group of maps: a `DISTINCT` over every pair of a predicate was one
+        // hash table of all of them before any join could narrow it (Swiss-Prot's
+        // `up:modified`, the `rdf:type` of every vertex for a Shape Fragment's class walks).
+        // `bag` leaves the duplicates for the reader to remove after its own join.
+        let mut groups: std::collections::BTreeMap<(usize, &str), Vec<&PropertyMap>> = Default::default();
+        for m in &self.maps {
+            if predicate.is_none_or(|p| p == m.predicate) && subjects.is_none_or(|s| s.contains(&m.subject.vertex)) {
+                groups.entry((m.subject.vertex, m.predicate.as_str())).or_default().push(m);
+            }
+        }
+        let mut bodies = Vec::new();
+        for group in groups.values() {
+            let mut parts = Vec::new();
+            for m in group {
+                parts.push(self.map(m, dictionary, predicate.is_none())?.body.as_ref().clone());
+            }
+            let union = union_all_of(parts, true).expect("a group has a map");
+            bodies.push(match bag || self.is_set(group) {
+                true => union,
+                false => SelectBuilder::new(vec![SelectItem::Wildcard(Default::default())])
+                    .distinct()
+                    .from(derived(query(union), "g"))
+                    .into_set_expr(),
+            });
         }
         Ok(match union_all_of(bodies, true) {
             Some(body) => query(body),

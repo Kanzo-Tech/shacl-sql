@@ -1,0 +1,29 @@
+{
+  "name": "@kanzo-tech/shacl-sql",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The host side of shacl-sql over an Apache GraphAr graph: a Shape Fragment written back as GraphAr.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@kanzo-tech/graphar": "^0.1.0-alpha.9"
+  },
+  "devDependencies": {
+    "@duckdb/node-api": "^1.5.5-r.5",
+    "@kanzo-tech/graphar": "^0.1.0-alpha.9",
+    "typescript": "^5.9.0"
+  }
+}

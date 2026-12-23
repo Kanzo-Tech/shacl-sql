@@ -28,6 +28,7 @@ use crate::validator::sql::ast::{
     string, union, union_all_of, with,
 };
 use crate::validator::sql::dialect::Dialect;
+use crate::validator::sql::reach::Reaches;
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, LITERAL, TRIPLE, TermExpr, compare_terms, well_formed_for};
 use crate::validator::sql::triples::{PREDICATE_COLUMN, Triples};
 use rudof_rdf::rdf_core::vocabs::RdfVocab;
@@ -148,6 +149,9 @@ pub(crate) struct Renderer<'a, D: ?Sized> {
     /// one `sh:minInclusive` of the UniProt shapes, every vertex table each time).
     /// `None` outside a filter, where a node is spelled by a lookup.
     spelled: RefCell<Option<BTreeSet<(String, String)>>>,
+    /// Over a mapping, the vertex types each relation's nodes can come from: a node's text is
+    /// read from those types' subjects only.
+    reaches: Option<Reaches<'a>>,
 }
 
 /// The alias of the dictionary's join that spells the node in `alias`'s `prefix` columns.
@@ -172,6 +176,7 @@ where
             inline: (0..plan.len()).map(|_| Cell::new(None)).collect(),
             run: RUNS.fetch_add(1, Ordering::Relaxed),
             spelled: RefCell::default(),
+            reaches: triples.mapping().map(|m| Reaches::new(plan, m)),
         }
     }
 
@@ -196,6 +201,21 @@ where
         {
             readers[id.index()] += 1;
         }
+        // Over a mapping, a predicate that only restrictions read is no table: each reads the
+        // maps of its own nodes' vertex types, joined to those nodes, and never the predicate
+        // whole. As one table, a Shape Fragment's `rdf:type`, which every class walk restricts,
+        // was the type of each of the human proteome's 8 M vertices, 1 GB. *What would reverse
+        // it:* a restriction that reads every map of a predicate many times over.
+        let mut restricted = vec![0usize; self.plan.len()];
+        if self.reaches.is_some() {
+            for id in &reached {
+                if let Op::Restrict { pairs, .. } = self.plan.op(*id)
+                    && matches!(self.plan.op(*pairs), Op::Predicate(_))
+                {
+                    restricted[pairs.index()] += 1;
+                }
+            }
+        }
         // How deep each inline relation nests the subqueries it reads; a
         // relation that would nest deeper than `NESTING` is a table instead.
         let mut depth = vec![0usize; self.plan.len()];
@@ -207,7 +227,8 @@ where
             // 4 GB; as tables the report query peaks near 250 MB. *What would reverse it:* a
             // compilation that reads class membership from the storage (a GraphAr vertex type is
             // a class) instead of from `rdf:type` triples, which makes the extent cheap inline.
-            let named = readers[id.index()] > 1 || matches!(self.plan.op(*id), Op::Closure { .. } | Op::Class(_));
+            let named = (readers[id.index()] > 1 && restricted[id.index()] < readers[id.index()])
+                || matches!(self.plan.op(*id), Op::Closure { .. } | Op::Class(_));
             let nested = 1 + self
                 .plan
                 .op(*id)
@@ -293,10 +314,22 @@ where
                 false,
             ));
             let text = format!("shacl_{}_text", self.run);
+            // Of the vertex types the checks' nodes can come from ([`Reaches`]).
+            let reach = self.reaches.as_ref().and_then(|reaches| {
+                checks.iter().try_fold(BTreeSet::new(), |mut types, check| {
+                    types.extend(reaches.of(check.rows, true)?);
+                    types.extend(reaches.of(check.rows, false)?);
+                    Some(types)
+                })
+            });
+            let dictionary = match &reach {
+                Some(types) => self.triples.dictionary_among(types, "d"),
+                None => self.triples.dictionary_factor("d"),
+            };
             tables.push((
                 text.clone(),
                 SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
-                    .from(self.triples.dictionary_factor("d").expect("checked"))
+                    .from(dictionary.expect("checked"))
                     .filter(Expr::InSubquery {
                         expr: Box::new(col("d", "id")),
                         subquery: Box::new(held),
@@ -331,7 +364,28 @@ where
 
     /// The rows of the triples relation that are triples of `fragment`.
     pub(crate) fn fragment(&self, fragment: RelId) -> Result<Query, SqlCompileError> {
-        Ok(self.triples.among(self.from(fragment, "m")?))
+        if self.reaches.is_none() {
+            return Ok(self.triples.among(self.from(fragment, "m")?));
+        }
+        // Over a mapping the fragment is triples of the data already, by id: a vertex is its id
+        // (its type and index, by the mapping's offsets), and only a term that is no vertex is
+        // spelled. A host writes them back as a graph through the same mapping's schema, which
+        // has every vertex's IRI already; spelling each from the dictionary held the text of the
+        // whole fragment in one `DISTINCT` (1.4 M triples of the human proteome, over 512 MB).
+        let (f, v) = (TermExpr::columns("m", "f"), TermExpr::columns("m", "v"));
+        let items = vec![
+            item(f.kind.clone(), "s_type"),
+            item(f.id.clone(), "s_id"),
+            item(f.lex.clone(), "s_value"),
+            item(col("m", PREDICATE_COLUMN), PREDICATE_COLUMN),
+            item(v.kind.clone(), "o_type"),
+            item(v.id.clone(), "o_id"),
+            item(v.lex.clone(), "o_value"),
+            item(v.datatype.clone(), "o_datatype"),
+            item(v.lang.clone(), "o_lang"),
+        ];
+        // A relation is a set already: a `DISTINCT` here was a second hash table of it all.
+        Ok(SelectBuilder::new(items).from(self.from(fragment, "m")?).into_query())
     }
 
     /// The nodes of `nodes` a subject can be, as a focus relation spells them.
@@ -370,10 +424,15 @@ where
                     None => empty(Sort::Nodes),
                 }
             },
-            Op::Predicate(iri) => SelectBuilder::new(pair(&TermExpr::columns("m", "s"), &TermExpr::columns("m", "o")))
-                .distinct()
-                .from(derived(self.triples.predicate(iri), "m"))
-                .into_query(),
+            Op::Predicate(iri) => {
+                let select = SelectBuilder::new(pair(&TermExpr::columns("m", "s"), &TermExpr::columns("m", "o")));
+                // Already a set over a mapping ([`Mapping::triples_among`]).
+                let select = if self.triples.predicate_is_set() { select } else { select.distinct() };
+                let demand = self.reaches.as_ref().and_then(|r| r.demand(id));
+                select
+                    .from(derived(self.triples.predicate_among(iri, demand.as_ref()), "m"))
+                    .into_query()
+            },
             Op::Scope => SelectBuilder::new(TermExpr::columns("m", "n").items("f"))
                 .distinct()
                 .from(derived(
@@ -448,20 +507,23 @@ where
                     unreachable!()
                 };
                 let (s, o) = (TermExpr::columns("a", "s"), TermExpr::columns("a", "o"));
-                SelectBuilder::new(pair(&s, &o))
-                    .distinct()
-                    .from(derived(self.triples.predicate(iri), "a"))
+                let select = SelectBuilder::new(pair(&s, &o));
+                // Of the maps whose subjects can be among the nodes ([`Reaches::demand`]), read
+                // as a bag: the duplicates an edge table or a list can hold go after the join too.
+                let subjects = self.reaches.as_ref().and_then(|r| r.of(*nodes, true));
+                let select = if self.triples.predicate_is_set_among(iri, subjects.as_ref()) {
+                    select
+                } else {
+                    select.distinct()
+                };
+                select
+                    .from(derived(self.triples.predicate_among_as(iri, subjects.as_ref(), true), "a"))
                     .join(join(self.from(*nodes, "n")?, x("n").same(&s)))
                     .into_query()
             }
             Op::Restrict { pairs, nodes } => SelectBuilder::new(items(Sort::Pairs, "a"))
                 .from(self.from(*pairs, "a")?)
-                .filter(exists(
-                    SelectBuilder::new(one())
-                        .from(self.from(*nodes, "n")?)
-                        .filter(x("n").same(&x("a")))
-                        .into_query(),
-                ))
+                .filter(member(x("a").key(), self.from(*nodes, "n")?, x("n").key()))
                 .into_query(),
             Op::Compose(a, b) => SelectBuilder::new(pair(&x("a"), &v("b")))
                 .from(self.from(*a, "a")?)
@@ -486,6 +548,7 @@ where
                     SelectBuilder::new(items(sort, "a")).from(self.from(*r, "a")?),
                     pred,
                     &Scope::new("a"),
+                    &[("a", *r)],
                 )?
                 .into_query(),
             Op::PairRows { pairs, with_value } => {
@@ -534,6 +597,7 @@ where
                         SelectBuilder::new(projection).from(self.from(*pairs, "a")?),
                         counted,
                         &Scope::new("a"),
+                        &[("a", *pairs)],
                     )?
                     .group_by(f.parts().to_vec())
                     .into_query();
@@ -616,6 +680,7 @@ where
                         .join(join(self.from(*right, "o")?, x("o").same(&x("a")))),
                     pred,
                     &scope,
+                    &[("a", *left), ("o", *right)],
                 )?
                 .into_query()
             },
@@ -650,7 +715,13 @@ where
 
     /// `select` filtered by `pred`, read in `scope`, with the joins of the dictionary that spell
     /// the nodes it reads the text of.
-    fn filter(&self, mut select: SelectBuilder, pred: &Pred, scope: &Scope) -> Result<SelectBuilder, SqlCompileError> {
+    fn filter(
+        &self,
+        mut select: SelectBuilder,
+        pred: &Pred,
+        scope: &Scope,
+        relations: &[(&str, RelId)],
+    ) -> Result<SelectBuilder, SqlCompileError> {
         let outer = self.spelled.replace(Some(BTreeSet::new()));
         let condition = self.pred(pred, scope);
         let spelled = self.spelled.replace(outer).unwrap_or_default();
@@ -659,8 +730,22 @@ where
             let id = format!("{prefix}_id");
             // The text of the nodes the relation holds, and of no other: a semi-join its ids
             // drive, where a join of the whole dictionary held all of it in memory.
+            // And only of the vertex types its nodes can come from ([`Reaches`]).
+            let reach = relations
+                .iter()
+                .find(|(a, _)| *a == alias)
+                .zip(self.reaches.as_ref())
+                .and_then(|((_, rel), reaches)| match prefix.as_str() {
+                    "f" => reaches.of(*rel, true),
+                    "v" => reaches.of(*rel, false),
+                    _ => None,
+                });
+            let dictionary = match &reach {
+                Some(types) => self.triples.dictionary_among(types, "d"),
+                None => self.triples.dictionary_factor("d"),
+            };
             let mut text = SelectBuilder::new(vec![item(col("d", "id"), "id"), item(col("d", "value"), "value")])
-                .from(self.triples.dictionary_factor("d").expect("spelled only with a dictionary"));
+                .from(dictionary.expect("spelled only with a dictionary"));
             if let Some(relation) = select.relation(&alias) {
                 text = text.filter(Expr::InSubquery {
                     expr: Box::new(col("d", "id")),
@@ -760,23 +845,31 @@ where
                 &self.spell(&self.expr(b, scope)?),
             )?),
             Pred::Same(a, b) => self.expr(a, scope)?.same(&self.expr(b, scope)?),
-            Pred::Member(e, r) => exists(
-                SelectBuilder::new(one())
-                    .from(self.from(*r, "m")?)
-                    .filter(TermExpr::columns("m", "f").same(&self.expr(e, scope)?))
-                    .into_query(),
+            Pred::Member(e, r) => member(
+                self.expr(e, scope)?.key(),
+                self.from(*r, "m")?,
+                TermExpr::columns("m", "f").key(),
             ),
-            Pred::PairMember(a, b, r) => exists(
-                SelectBuilder::new(one())
-                    .from(self.from(*r, "m")?)
-                    .filter(and(
-                        TermExpr::columns("m", "f").same(&self.expr(a, scope)?),
-                        TermExpr::columns("m", "v").same(&self.expr(b, scope)?),
-                    ))
-                    .into_query(),
-            ),
+            Pred::PairMember(a, b, r) => {
+                let both = |a: Expr, b: Expr| compare(compare(a, BinaryOperator::StringConcat, string("\u{2}")), BinaryOperator::StringConcat, b);
+                member(
+                    both(self.expr(a, scope)?.key(), self.expr(b, scope)?.key()),
+                    self.from(*r, "m")?,
+                    both(TermExpr::columns("m", "f").key(), TermExpr::columns("m", "v").key()),
+                )
+            },
         })
     }
+}
+
+/// Whether `key` is one of the keys `of` takes over `relation` ([`TermExpr::key`]); unknown is
+/// no, as `EXISTS` read it.
+fn member(key: Expr, relation: TableFactor, of: Expr) -> Expr {
+    known_true(Expr::InSubquery {
+        expr: Box::new(key),
+        subquery: Box::new(SelectBuilder::new(vec![SelectItem::UnnamedExpr(of)]).from(relation).into_query()),
+        negated: false,
+    })
 }
 
 /// The aliases a predicate's columns are read under.
