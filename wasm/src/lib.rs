@@ -335,9 +335,11 @@ impl SqlEngine for Js {
 
 /// Validates the graph `mapping_json` describes under `shapes`, running every statement through
 /// `query`; resolves to the results as JSON: `focus, path, value, component, severity, shape`.
+/// With `focus`, the name of a relation of nodes (`s_type, s_id, s_value`), only those nodes are
+/// focus nodes: a host validates a graph larger than the page's memory a window of them at a time.
 #[wasm_bindgen]
-pub async fn validate(shapes: String, mapping_json: String, query: Function) -> Result<String, JsError> {
-    let report = validate_mapped(&schema(&shapes)?, mapping(&mapping_json)?, None, &Js(query))
+pub async fn validate(shapes: String, mapping_json: String, query: Function, focus: Option<String>) -> Result<String, JsError> {
+    let report = validate_mapped(&schema(&shapes)?, mapping(&mapping_json)?, focus.as_deref(), &Js(query))
         .await
         .map_err(|e| JsError::new(&e.to_string()))?;
     let text = |o: Option<String>| o.map(serde_json::Value::String).unwrap_or(serde_json::Value::Null);
