@@ -31,7 +31,7 @@
 
 use crate::validator::sql::SqlCompileError;
 use crate::validator::sql::ast::{
-    SelectBuilder, and, and_all, case, col, cte, cte_ref, derived, eq, exists, function, item, join, number, one_of,
+    SelectBuilder, and, and_all, boolean, case, col, cte, cte_ref, derived, eq, exists, function, item, join, number, one_of,
     not_eq, parse_object_name, is_null, query, scalar, string, table, union, with,
 };
 use crate::validator::sql::term::{BLANK, EncodedTerm, IRI, TermExpr, encode_object};
@@ -473,9 +473,13 @@ impl Triples {
                     .distinct()
                     .from(derived(typed, "i"))
                     .into_query(),
-                // No map makes `rdf:type`: the predicate's empty relation.
+                // No map can type a node of the class, or none of the nodes `among` holds: no
+                // instances. Not the predicate's relation, which is every `rdf:type` pair when
+                // some map makes one, and made every typed node an instance of a class the data
+                // never names (`sh:or ( [ sh:class A ] [ sh:class B ] )` with no B conformed).
                 None => SelectBuilder::new(TermExpr::columns("i", "s").items("n"))
                     .from(derived(self.predicate(&RdfVocab::rdf_type()), "i"))
+                    .filter(boolean(false))
                     .into_query(),
             };
             return instances;

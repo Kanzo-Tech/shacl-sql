@@ -210,13 +210,18 @@ where
         // whole. As one table, a Shape Fragment's `rdf:type`, which every class walk restricts,
         // was the type of each of the human proteome's 8 M vertices, 1 GB. *What would reverse
         // it:* a restriction that reads every map of a predicate many times over.
+        //
+        // Such a restriction reads its nodes twice: their ids bound the maps it reads, and the
+        // pairs read are joined to them ([`Self::relation`]). So its nodes are a table, read
+        // once by each, where inline they were one subquery that only the first could take.
         let mut restricted = vec![0usize; self.plan.len()];
         if self.reaches.is_some() {
             for id in &reached {
-                if let Op::Restrict { pairs, .. } = self.plan.op(*id)
+                if let Op::Restrict { pairs, nodes } = self.plan.op(*id)
                     && matches!(self.plan.op(*pairs), Op::Predicate(_))
                 {
                     restricted[pairs.index()] += 1;
+                    readers[nodes.index()] += 1;
                 }
             }
         }
